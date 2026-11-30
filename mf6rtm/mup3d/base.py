@@ -102,7 +102,16 @@ class Block:
         Returns
         -------
         None
+
+        Raises
+        ------
+        TypeError
+            With table input, which takes ``equilibrate`` in the settings
+            table or as a keyword option instead.
         """
+        if getattr(self, 'block_numbers', None) is not None:
+            raise TypeError(f"{type(self).__name__} with table input takes 'equilibrate' in the "
+                            "settings table or as a keyword option, not set_equilibrate_solutions()")
         self.eq_solutions = eq_solutions
 
     def set_options(self, options) -> None:
@@ -115,7 +124,16 @@ class Block:
         Returns
         -------
         None
+
+        Raises
+        ------
+        TypeError
+            With table input, which takes the options in the settings table
+            or as keyword options instead.
         """
+        if getattr(self, 'block_numbers', None) is not None:
+            raise TypeError(f"{type(self).__name__} with table input takes its options in the "
+                            "settings table or as keyword options, not set_options()")
         self.options = options
 
 class GasPhase(Block):
@@ -287,27 +305,166 @@ class EquilibriumPhases(Block):
         self.data = utils.fill_missing_minerals(self.data)
 
 class ExchangePhases(Block):
-    """The ExchangePhases Block.
+    """The ExchangePhases Block (PHREEQC ``EXCHANGE``).
 
     Attributes
     ----------
-    parameters : dict, optional
-        Dictionary of parameters for the exchange phases. Default is None.
+    block_numbers : list of int or None
+        Block numbers written to the script (``EXCHANGE 3``), or None for
+        dict input (blocks ``1..n`` in order).
+    entries : dict
+        ``{number: {exchanger: {column: value}}}`` from the components table.
+    settings : dict
+        ``{number: {setting: value}}`` from the settings table.
+    keyword_options : dict
+        Settings shared by all blocks, from keyword arguments.
     """
-    def __init__(self, data) -> None:
-        super().__init__(data)
+    def __init__(self, components, settings=None, ic=None, **options) -> None:
+        """Initialize an ExchangePhases instance.
+
+        Parameters
+        ----------
+        components : pandas.DataFrame
+            One row per exchanger per block. Required columns are ``block``
+            and ``exchanger``: an exchange site (``X``) or an exchange
+            species (``CaX2``). Give either ``m0``, the moles of the
+            exchanger, or ``phase``, ``phase_type`` (``equilibrium_phase``
+            or ``kinetic_reactant``) and ``per_mole``, the moles of exchange
+            sites per mole of the phase, as in PHREEQC. Read a CSV file with
+            ``pd.read_csv``. A dict ``{block: {exchanger: {"m0": ..}}}`` is
+            still accepted but deprecated.
+        settings : pandas.DataFrame, optional
+            One row per block: ``block`` and any of ``note``,
+            ``equilibrate`` and ``pitzer_exchange_gammas`` (bool).
+        ic : int or ndarray, optional
+            Block number(s) of the initial condition. It has no default:
+            give it here or with ``set_ic()`` before
+            ``Mup3d.set_exchange_phases()``.
+        **options
+            ``equilibrate`` and ``pitzer_exchange_gammas`` for all blocks; a
+            block's settings row takes precedence. ``equilibrate`` is the
+            solution number the exchanger is equilibrated with, or
+            ``"none"`` to keep the given composition. By default each block
+            equilibrates with the first solution (the lowest solution
+            number). An exchange site such as ``X`` (a species in
+            ``EXCHANGE_MASTER_SPECIES``) has no composition, so it must be
+            equilibrated: with ``"none"``, writing the PHREEQC script raises
+            a ValueError. Give the exchanger with its cations instead, e.g.
+            ``NaX`` or ``CaX2``.
+
+        Raises
+        ------
+        ValueError
+            If a table defines no blocks, has unknown or missing columns, a
+            non-numeric value in a numeric column, a duplicate exchanger, or a
+            line with neither ``m0`` nor a phase, or with both.
+        """
+        if isinstance(components, dict):
+            if settings is not None or options:
+                raise TypeError("settings and options require a components DataFrame")
+            tables.warn_dict_input("ExchangePhases")
+            super().__init__(components, ic)
+            self.block_numbers = None
+            self.entries = {}
+            self.settings = {}
+            self.keyword_options = {}
+            return
+
+        options = tables.check_options(options, tables.EXCHANGE_OPTIONS, (), "ExchangePhases",
+                                       tables.EXCHANGE_FLAGS)
+        tables.read_equilibrate(options, {}, "ExchangePhases")
+        block_numbers, entries, block_settings = tables.read_exchange_tables(components, settings)
+        # data keeps the dict-input layout ({position: {exchanger: {"m0": ..}}}),
+        # with the exchangers given by m0, for the externalio layer files
+        data = {pos: {name: {"m0": entry["m0"]} for name, entry in entries.get(number, {}).items()
+                      if "m0" in entry}
+                for pos, number in enumerate(block_numbers)}
+        super().__init__(data, ic)
+        self.block_numbers = block_numbers
+        self.entries = entries
+        self.settings = block_settings
+        self.keyword_options = options
 
 class KineticPhases(Block):
-    """The KineticPhases Block.
+    """The KineticPhases Block (PHREEQC ``KINETICS``).
 
     Attributes
     ----------
+    block_numbers : list of int or None
+        Block numbers written to the script (``KINETICS 3``), or None for
+        dict input (blocks ``1..n`` in order).
+    settings : dict
+        ``{number: {setting: value}}`` from the settings table.
+    keyword_options : dict
+        Settings shared by all blocks, from keyword arguments.
     parameters : dict, optional
         Dictionary of parameters for the kinetic phases. Default is None.
     """
-    def __init__(self, data) -> None:
-        super().__init__(data)
-        self.data = utils.fill_missing_minerals(data)
+    def __init__(self, components, settings=None, ic=None, **options) -> None:
+        """Initialize a KineticPhases instance.
+
+        Parameters
+        ----------
+        components : pandas.DataFrame
+            One row per rate per block. Required columns are ``block``,
+            ``rate`` (the name of a rate in ``RATES``) and ``m0``. Optional
+            columns are ``parm1``, ``parm2``, ... (the ``-parms`` values, in
+            order), ``formula`` and ``tol``. Read a CSV file with
+            ``pd.read_csv``. A dict ``{block: {rate: {"m0": .., "parms": [..]}}}``
+            is still accepted but deprecated.
+        settings : pandas.DataFrame, optional
+            One row per block: ``block`` and any of ``note``,
+            ``step_divide``, ``runge_kutta`` (1, 2, 3 or 6),
+            ``bad_step_max``, ``cvode`` (bool), ``cvode_steps`` and
+            ``cvode_order`` (1 to 5), the PHREEQC KINETICS options for the
+            whole block. ``cvode_steps`` and ``cvode_order`` need ``cvode``.
+        ic : int or ndarray, optional
+            Block number(s) of the initial condition. It has no default:
+            give it here or with ``set_ic()`` before ``Mup3d.set_phases()``.
+        **options
+            The settings columns other than ``note``, for all blocks; a
+            block's settings row takes precedence. ``steps`` is not
+            accepted: each reaction step lasts one MODFLOW 6 time step.
+
+        Raises
+        ------
+        ValueError
+            If a table defines no blocks, has unknown or missing columns, an
+            empty ``m0``, a non-numeric value in a numeric column, a
+            duplicate rate or a gap in the ``parm`` columns, or if ``steps``
+            is given.
+
+        Notes
+        -----
+        As with dict input, every rate listed in any block is added to the
+        other blocks with ``m0`` 0. With table input it keeps the ``parms``,
+        ``formula`` and ``tol`` of the first block that lists it, so that the
+        KINETICS lines stay valid. The padding is kept for the
+        ``externalio`` layer files (see #38).
+        """
+        if isinstance(components, dict):
+            if settings is not None or options:
+                raise TypeError("settings and options require a components DataFrame")
+            tables.warn_dict_input("KineticPhases")
+            super().__init__(components, ic)
+            tables.warn_dict_steps(self.data)
+            self.data = utils.fill_missing_minerals(self.data)
+            self.block_numbers = None
+            self.settings = {}
+            self.keyword_options = {}
+        else:
+            tables.reject_steps(options, settings)
+            options = tables.check_options(options, tables.KINETIC_OPTIONS,
+                                           tables.KINETIC_SETTING_NUMERIC, "KineticPhases",
+                                           tables.KINETIC_FLAGS)
+            tables.check_kinetic_settings(options, "KineticPhases options")
+            block_numbers, data, block_settings = tables.read_kinetic_tables(components, settings)
+            for number in block_numbers:
+                tables.check_cvode({**options, **block_settings.get(number, {})}, number)
+            super().__init__(data, ic)
+            self.block_numbers = block_numbers
+            self.settings = block_settings
+            self.keyword_options = options
         self.parameters = None
 
     def set_parameters(self, parameters):
@@ -321,16 +478,90 @@ class KineticPhases(Block):
         self.parameters = parameters
 
 class SurfacePhases(Block):
-    """The SurfacePhases Block.
+    """The SurfacePhases Block (PHREEQC ``SURFACE``).
 
     Attributes
     ----------
-    parameters : dict, optional
-        Dictionary of parameters for the surfaces. Default is None.
+    block_numbers : list of int or None
+        Block numbers written to the script (``SURFACE 3``), or None for
+        dict input (blocks ``1..n`` in order).
+    settings : dict
+        ``{number: {setting: value}}`` from the settings table.
+    keyword_options : dict
+        Settings shared by all blocks, from keyword arguments.
     """
-    def __init__(self, data) -> None:
-        super().__init__(data)
-        # super().__init__(ic)
+    def __init__(self, components, settings=None, ic=None, **options) -> None:
+        """Initialize a SurfacePhases instance.
+
+        Parameters
+        ----------
+        components : pandas.DataFrame
+            One row per binding site per block. Required columns are
+            ``block`` and ``surface`` (the binding site, e.g. ``Hfo_w``).
+            Give either ``sites`` (moles, or sites/nm2 with
+            ``sites_units=density``), optionally with ``area`` (m2/g) and
+            ``mass`` (g), or ``phase``, ``phase_type``
+            (``equilibrium_phase`` or ``kinetic_reactant``), ``per_mole``
+            (sites per mole of the phase) and optionally ``area_per_mole``
+            (m2/mol), as in PHREEQC. Read a CSV file with ``pd.read_csv``. A
+            dict ``{block: {surface: [values]}}`` is still accepted but
+            deprecated.
+        settings : pandas.DataFrame, optional
+            One row per block: ``block`` and any of ``note``,
+            ``equilibrate``, ``sites_units`` (``absolute`` or ``density``),
+            ``no_edl``, ``diffuse_layer``, ``donnan`` and
+            ``only_counter_ions`` (bool). ``diffuse_layer`` and ``donnan``
+            also take the thickness of the diffuse layer in m.
+        ic : int or ndarray, optional
+            Block number(s) of the initial condition. It has no default:
+            give it here or with ``set_ic()`` before ``Mup3d.set_phases()``.
+        **options
+            The settings columns other than ``note``, for all blocks; a
+            block's settings row takes precedence. ``equilibrate`` is the
+            solution number the surface is equilibrated with, or ``"none"``
+            to write no ``-equilibrate``: the sites then start in their
+            neutral form (e.g. ``Hfo_wOH``) and react with the cell's
+            solution in the first step. By default each block equilibrates
+            with the first solution (the lowest solution number).
+            ``no_edl``, ``diffuse_layer`` and
+            ``donnan`` are alternatives; without any of them PHREEQC uses
+            the generalized two-layer model. The CD-MUSIC and constant
+            capacitance models are not supported.
+
+        Raises
+        ------
+        ValueError
+            If a table defines no blocks, has unknown or missing columns, a
+            non-numeric value in a numeric column, a duplicate binding site,
+            a line with neither ``sites`` nor a phase, or with both, or
+            conflicting options, or if the first binding site of a surface
+            has no area when the electrostatic model (any model but
+            ``no_edl``) or ``sites_units=density`` needs it.
+        """
+        if isinstance(components, dict):
+            if settings is not None or options:
+                raise TypeError("settings and options require a components DataFrame")
+            tables.warn_dict_input("SurfacePhases")
+            super().__init__(components, ic)
+            self.block_numbers = None
+            self.settings = {}
+            self.keyword_options = {}
+            return
+
+        options = tables.check_options(options, tables.SURFACE_OPTIONS, (), "SurfacePhases",
+                                       tables.SURFACE_FLAGS)
+        tables.read_equilibrate(options, {}, "SurfacePhases")
+        tables.read_layers(options, "in SurfacePhases options")
+        block_numbers, entries, block_settings = tables.read_surface_tables(components, settings)
+        for number in block_numbers:
+            merged = {**options, **block_settings.get(number, {})}
+            tables.check_surface_settings(merged, number)
+            tables.check_surface_area(entries.get(number, {}), merged, number)
+        data = {pos: entries.get(number, {}) for pos, number in enumerate(block_numbers)}
+        super().__init__(data, ic)
+        self.block_numbers = block_numbers
+        self.settings = block_settings
+        self.keyword_options = options
 
 class ChemStress():
     """The ChemStress class for handling stress period data.
@@ -661,6 +892,12 @@ class Mup3d(object):
         if phase_class not in phase_types:
             raise AssertionError(f'{phase_class.__name__} is not a recognized phase type')
 
+        # no default: not every cell needs these phases, so a missing ic is likely a mistake
+        if phase.ic is None:
+            raise ValueError(
+                f"{phase_class.__name__} has no ic: pass ic= (a block number, or an array of block "
+                "numbers per cell) or call set_ic() before set_phases()"
+            )
         # Proceed with the common logic
         if isinstance(phase.ic, (int, float)):
             phase.ic = np.reshape([phase.ic]*self.nxyz, self.grid_shape)
@@ -682,6 +919,11 @@ class Mup3d(object):
         """
         assert isinstance(exchanger, ExchangePhases), 'exchanger must be an instance of the Exchange class'
         # exchanger.data = {i: exchanger.data[key] for i, key in enumerate(exchanger.data.keys())}
+        if exchanger.ic is None:
+            raise ValueError(
+                "ExchangePhases has no ic: pass ic= (a block number, or an array of block "
+                "numbers per cell) or call set_ic() before set_exchange_phases()"
+            )
         if isinstance(exchanger.ic, (int, float)):
             exchanger.ic = np.reshape([exchanger.ic]*self.nxyz, self.grid_shape)
         assert exchanger.ic.shape == self.grid_shape, f'Initial conditions array must be an array of the shape {self.grid_shape} not {exchanger.ic.shape}'
@@ -862,6 +1104,49 @@ class Mup3d(object):
             f"name as a string; got {type(add_charge_flag).__name__}"
         )
 
+    def _related_phases(self):
+        """Return ``{phase_type: {block: phases}}`` for EQUILIBRIUM_PHASES and KINETICS.
+
+        Used to check the EXCHANGE and SURFACE lines related to a phase.
+        """
+        defined = {}
+        for phase_type, block in (("equilibrium_phase", self.equilibrium_phases),
+                                  ("kinetic_reactant", self.kinetic_phases)):
+            if block is None:
+                continue
+            numbers = block.block_numbers or [key + 1 for key in block.data]
+            defined[phase_type] = {number: set(phases)
+                                   for number, phases in zip(numbers, block.data.values())}
+        return defined
+
+    def _check_related_ic(self, ic1):
+        """Check that cells with a related EXCHANGE or SURFACE block hold the same phase block.
+
+        The number of sites of ``X Calcite equilibrium_phase 0.5`` in
+        ``EXCHANGE 3`` is set from the Calcite in ``EQUILIBRIUM_PHASES 3``;
+        PHREEQC does not change it for a cell whose minerals come from another
+        block, so such a cell must use ``EQUILIBRIUM_PHASES 3`` too.
+        """
+        columns = {"equilibrium_phase": (1, "EquilibriumPhases"),
+                   "kinetic_reactant": (6, "KineticPhases")}
+        for block, col, keyword in [(self.exchange_phases, 2, "EXCHANGE"),
+                                    (self.surfaces_phases, 3, "SURFACE")]:
+            numbers = getattr(block, 'block_numbers', None)
+            if numbers is None:
+                continue
+            for pos, number in enumerate(numbers):
+                entries = (block.entries.get(number, {}) if keyword == "EXCHANGE"
+                           else block.data[pos])
+                for name, phase, phase_type in tables.related_lines(entries):
+                    phase_col, phase_class = columns[phase_type]
+                    other = sorted(set(ic1[ic1[:, col] == number, phase_col].tolist()) - {number})
+                    if other:
+                        raise ValueError(
+                            f"{name} in {keyword} {number} is related to {phase}, so its sites are "
+                            f"set from {tables.RELATED_KEYWORDS[phase_type]} {number}, but cells "
+                            f"with {keyword} {number} have {phase_class} ic {other}; give these "
+                            f"cells {phase_class} ic {number}")
+
     def generate_phreeqc_script(self, add_charge_flag=False):
         """
         Generates the phinp file for the MF6RTM model.
@@ -974,13 +1259,29 @@ class Mup3d(object):
 
         # check if self.exchange_phases is not None
         if self.exchange_phases is not None:
+            ex_numbers = getattr(self.exchange_phases, 'block_numbers', None)
             for i in self.exchange_phases.data.keys():
                 # Get the current   phases
-                phases = self.exchange_phases.data[i]
+                if ex_numbers is None:
+                    phases = self.exchange_phases.data[i]
+                else:
+                    phases = self.exchange_phases.entries.get(ex_numbers[i], {})
                 # check if all equilibrium phases are in the database
                 names = utils.get_compound_names(self.database, 'EXCHANGE')
                 missing = ', '.join(key for key in phases.keys() if key not in names)
                 assert all(key in names for key in phases.keys()), f'Following phases are not in database: {missing}'
+                if ex_numbers is not None:
+                    number = ex_numbers[i]
+                    settings = {**self.exchange_phases.keyword_options,
+                                **self.exchange_phases.settings.get(number, {})}
+                    tables.check_related_blocks(phases, 'EXCHANGE', number, self._related_phases())
+                    eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'EXCHANGE', number)
+                    if eq_sol is None:
+                        tables.check_exchange_sites(
+                            phases, utils.get_compound_names(self.database, 'EXCHANGE_MASTER_SPECIES'),
+                            number)
+                    script += tables.exchange_block(number, phases, settings, eq_sol)
+                    continue
                 assert self.exchange_phases.eq_solutions is not None, 'No equilibrate solutions defined'
                 assert isinstance(self.exchange_phases.eq_solutions, (list, np.ndarray)), "exchange_phases.eq_solutions must be a list or numpy array"
                 assert len(self.exchange_phases.data.keys()) == len(self.exchange_phases.eq_solutions), "Mismatch between number of exchangers and eq_solutions"
@@ -994,6 +1295,7 @@ class Mup3d(object):
 
         # check if self.kinetic_phases is not None
         if self.kinetic_phases is not None:
+            kin_numbers = getattr(self.kinetic_phases, 'block_numbers', None)
             for i in self.kinetic_phases.data.keys():
                 # Get the current   phases
                 phases = self.kinetic_phases.data[i]
@@ -1005,9 +1307,16 @@ class Mup3d(object):
                 missing = ', '.join(key for key in phases.keys() if key not in names)
                 assert all(key in names for key in phases.keys()), f'Following phases are not in database: {missing}'
 
-                script += utils.handle_block(phases, utils.generate_kinetics_block, i)
+                if kin_numbers is None:
+                    script += utils.handle_block(phases, utils.generate_kinetics_block, i)
+                else:
+                    number = kin_numbers[i]
+                    settings = {**self.kinetic_phases.keyword_options,
+                                **self.kinetic_phases.settings.get(number, {})}
+                    script += tables.kinetics_block(number, phases, settings)
 
         if self.surfaces_phases is not None:
+            surf_numbers = getattr(self.surfaces_phases, 'block_numbers', None)
             for i in self.surfaces_phases.data.keys():
                 # Get the current   phases
                 phases = self.surfaces_phases.data[i]
@@ -1015,6 +1324,14 @@ class Mup3d(object):
                 names = utils.get_compound_names(self.database, 'SURFACE_MASTER_SPECIES')
                 missing = ', '.join(key for key in phases.keys() if key not in names)
                 assert all(key in names for key in phases.keys()), f'Following phases are not in database: {missing}'
+                if surf_numbers is not None:
+                    number = surf_numbers[i]
+                    settings = {**self.surfaces_phases.keyword_options,
+                                **self.surfaces_phases.settings.get(number, {})}
+                    tables.check_related_blocks(phases, 'SURFACE', number, self._related_phases())
+                    eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'SURFACE', number)
+                    script += tables.surface_block(number, phases, settings, eq_sol)
+                    continue
                 # Equilibrate each surface with its zone's solution (mirrors the
                 # exchange path); fall back to the first solution if no targets
                 # were set (solution 1 for dict input, the first block number
@@ -1177,13 +1494,17 @@ class Mup3d(object):
             ic1[:, 6] = np.reshape(self.kinetic_phases.ic, self.nxyz)  # Kinetics
 
         # table input: every number in ic must be a defined block
-        for block, col in [(self.solutions, 0), (self.equilibrium_phases, 1)]:
+        for block, col in [(self.solutions, 0), (self.equilibrium_phases, 1),
+                           (self.exchange_phases, 2), (self.surfaces_phases, 3),
+                           (self.kinetic_phases, 6)]:
             block_numbers = getattr(block, 'block_numbers', None)
             if block_numbers is not None:
                 unknown = sorted(set(np.unique(ic1[:, col]).tolist()) - set(block_numbers) - {-1})
                 if unknown:
                     raise ValueError(f'{type(block).__name__} ic refers to undefined block(s) '
                                      f'{unknown}; defined blocks are {block_numbers}')
+
+        self._check_related_ic(ic1)
 
         ic1_flatten = ic1.flatten('F')
 
@@ -1689,6 +2010,7 @@ class Mup3d(object):
                     stacklevel=2,
                 )
             self._warn_si_differs_between_blocks()
+            self._warn_externalio_exchange_and_kinetics()
             self.write_internal_parameters()
             self.write_external_files_layered()
         self.save_config()
@@ -1715,6 +2037,53 @@ class Mup3d(object):
                 f"si differs between blocks for {', '.join(differ)}",
                 stacklevel=3,
             )
+
+    def _warn_externalio_exchange_and_kinetics(self):
+        """Warn about EXCHANGE and KINETICS input that externalio does not carry over.
+
+        externalio rewrites EXCHANGE with ``m0`` and ``-equilibrate 1`` only,
+        and KINETICS with ``m0`` and the ``parms`` and ``formula`` of the
+        first block.
+        """
+        lost = []
+        exchange = self.exchange_phases
+        if exchange is not None and getattr(exchange, 'block_numbers', None) is not None:
+            sol_numbers = getattr(self.solutions, 'block_numbers', None)
+            for number in exchange.block_numbers:
+                settings = {**exchange.keyword_options, **exchange.settings.get(number, {})}
+                eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'EXCHANGE', number)
+                if eq_sol != 1:
+                    lost.append(f"equilibrate {eq_sol} in EXCHANGE {number}")
+                if 'pitzer_exchange_gammas' in settings:
+                    lost.append(f"pitzer_exchange_gammas in EXCHANGE {number}")
+                related = [name for name, entry in exchange.entries.get(number, {}).items()
+                           if 'phase' in entry]
+                if related:
+                    lost.append(f"exchangers related to a phase ({', '.join(related)}) "
+                                f"in EXCHANGE {number}")
+        kinetics = self.kinetic_phases
+        if kinetics is not None:
+            data = kinetics.data
+            first = data[next(iter(data))]
+            for key in ('parms', 'formula'):
+                differ = sorted(name for name in first
+                                if any(phases.get(name, {}).get(key) != first[name].get(key)
+                                       for phases in data.values() if name in phases))
+                if differ:
+                    lost.append(f"{key} of blocks other than the first for {', '.join(differ)}")
+            tol = sorted({name for phases in data.values() for name, values in phases.items()
+                          if 'tol' in values})
+            if tol:
+                lost.append(f"tol for {', '.join(tol)}")
+            settings = getattr(kinetics, 'settings', {})
+            options = getattr(kinetics, 'keyword_options', {})
+            given = [key for key in tables.KINETIC_OPTIONS
+                     if key in options or any(key in values for values in settings.values())]
+            if given:
+                lost.append(', '.join(given))
+        if lost:
+            warnings.warn("externalio rewrites EXCHANGE and KINETICS per cell; these are not "
+                          "carried over: " + "; ".join(lost), stacklevel=3)
 
     def initialize_chem_stress(
         self,

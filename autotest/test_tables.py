@@ -8,7 +8,8 @@ import pandas as pd
 import pytest
 
 from mf6rtm import utils
-from mf6rtm.mup3d import ChemStress, EquilibriumPhases, ExchangePhases, Mup3d, Solutions, SurfacePhases, tables
+from mf6rtm.mup3d import (ChemStress, EquilibriumPhases, ExchangePhases, KineticPhases, Mup3d,
+                          Solutions, SurfacePhases, tables)
 
 DATA = Path(__file__).resolve().parent.parent / "docs" / "tutorials" / "data"
 DATABASE = str(DATA / "tut01_datab.dat")
@@ -627,3 +628,483 @@ class TestEquilibrateWithTableSolutions:
         model.set_exchange_phases(exchanger)
         with pytest.raises(ValueError, match=r"undefined solution 1; defined solutions are \[10, 20\]"):
             model.initialize()
+
+
+# ==================== ExchangePhases ====================
+
+def numbered_solutions():
+    """tut01 solutions numbered 10 and 20 instead of 1 and 2."""
+    components, settings = tut01_solution_tables()
+    components["block"] = components["block"].replace({1: 10, 2: 20})
+    settings["block"] = settings["block"].replace({1: 10, 2: 20})
+    return Solutions(components, settings)
+
+
+def exchange_table():
+    return pd.DataFrame({
+        "block": [3, 3, 7],
+        "exchanger": ["X", "NaX", "CaX2"],
+        "m0": [0.087, 0.0035, 0.04],
+    })
+
+
+class TestExchangePhasesTable:
+
+    def test_blocks_and_default_equilibrate(self, tmp_path):
+        exchanger = ExchangePhases(exchange_table(), pd.DataFrame({"block": [7], "note": ["clay"]}),
+                                   ic=np.array([[[3, 3, 7, 7]]]))
+        assert exchanger.block_numbers == [3, 7]
+        assert exchanger.data == {0: {"X": {"m0": 0.087}, "NaX": {"m0": 0.0035}},
+                                  1: {"CaX2": {"m0": 0.04}}}
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(exchanger)
+        model.initialize()
+        assert script_blocks(open(model.phinp).read(), "EXCHANGE") == {
+            "EXCHANGE 3": ["-equilibrate 10", "X 8.70000e-02", "NaX 3.50000e-03"],
+            "EXCHANGE 7 clay": ["-equilibrate 10", "CaX2 4.00000e-02"],
+        }
+
+    def test_equilibrate_settings_option_and_none(self, tmp_path):
+        settings = pd.DataFrame({"block": [3, 7], "equilibrate": [20, "none"],
+                                 "pitzer_exchange_gammas": [np.nan, False]})
+        exchanger = ExchangePhases(exchange_table(), settings, ic=3, equilibrate=10)
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(exchanger)
+        blocks = script_blocks(model.generate_phreeqc_script(), "EXCHANGE")
+        assert blocks["EXCHANGE 3"][0] == "-equilibrate 20"
+        assert blocks["EXCHANGE 7"] == ["-pitzer_exchange_gammas false", "CaX2 4.00000e-02"]
+
+    def test_related_to_phase(self, tmp_path):
+        components = pd.DataFrame({"block": [1], "exchanger": ["X"], "phase": ["Goethite"],
+                                   "phase_type": ["equilibrium_phase"], "per_mole": [0.3]})
+        exchanger = ExchangePhases(components, ic=1)
+        assert exchanger.data == {0: {}}
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Goethite"], "si": [0.0],
+                                             "m0": [0.01]}), ic=1)
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1), eq)
+        model.set_exchange_phases(exchanger)
+        model.initialize()
+        assert script_blocks(open(model.phinp).read(), "EXCHANGE") == {
+            "EXCHANGE 1": ["-equilibrate 1", "X Goethite equilibrium_phase 3.00000e-01"]}
+
+    @pytest.mark.parametrize("eq_table, kinetics, match", [
+        (None, None, r"X in EXCHANGE 1 is related to Goethite, but EQUILIBRIUM_PHASES 1 is not "
+                     "defined"),
+        (pd.DataFrame({"block": [2], "phase": ["Goethite"], "si": [0.0], "m0": [0.01]}), None,
+         "but EQUILIBRIUM_PHASES 1 is not defined"),
+        (pd.DataFrame({"block": [1], "phase": ["Calcite"], "si": [0.0], "m0": [0.01]}), None,
+         "X in EXCHANGE 1 is related to Goethite, which is not in EQUILIBRIUM_PHASES 1"),
+        (None, pd.DataFrame({"block": [1], "rate": ["Calcite"], "m0": [1e-3]}),
+         "related to Goethite, which is not in KINETICS 1"),
+    ])
+    def test_related_phase_block_missing_raises(self, tmp_path, eq_table, kinetics, match):
+        phase_type = "equilibrium_phase" if kinetics is None else "kinetic_reactant"
+        components = pd.DataFrame({"block": [1], "exchanger": ["X"], "phase": ["Goethite"],
+                                   "phase_type": [phase_type], "per_mole": [0.3]})
+        eq = None if eq_table is None else EquilibriumPhases(eq_table, ic=int(eq_table["block"][0]))
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1), eq)
+        model.set_exchange_phases(ExchangePhases(components, ic=1))
+        if kinetics is not None:
+            model.set_phases(KineticPhases(kinetics, ic=1))
+        with pytest.raises(ValueError, match=match):
+            model.generate_phreeqc_script()
+
+    def test_related_phase_ic_mismatch_raises(self, tmp_path):
+        components = pd.DataFrame({"block": [3], "exchanger": ["X"], "phase": ["Goethite"],
+                                   "phase_type": ["equilibrium_phase"], "per_mole": [0.3]})
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1, 3], "phase": ["Goethite", "Goethite"],
+                                             "si": [0.0, 0.0], "m0": [0.1, 0.01]}),
+                               ic=np.array([[[3, 3, 1, 1]]]))
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1), eq)
+        model.set_exchange_phases(ExchangePhases(components, ic=3))
+        with pytest.raises(ValueError, match=r"X in EXCHANGE 3 is related to Goethite, so its sites "
+                                             r"are set from EQUILIBRIUM_PHASES 3, but cells with "
+                                             r"EXCHANGE 3 have EquilibriumPhases ic \[1\]; give "
+                                             "these cells EquilibriumPhases ic 3"):
+            model.initialize()
+
+    @pytest.mark.parametrize("change, match", [
+        ({"m0": [np.nan, 0.0035, 0.04]}, r"X in EXCHANGE 3: give 'm0', or 'phase'"),
+        ({"phase": ["Goethite", np.nan, np.nan]}, r"give either \['m0'\] or 'phase'"),
+        ({"m0": [np.nan, 0.0035, 0.04], "phase": ["Goethite", np.nan, np.nan]},
+         r"related to a phase needs \['phase_type', 'per_mole'\]"),
+        ({"m0": [np.nan, 0.0035, 0.04], "phase": ["Goethite", np.nan, np.nan],
+          "phase_type": ["mineral", np.nan, np.nan], "per_mole": [0.3, np.nan, np.nan]},
+         "'phase_type' must be one of"),
+        ({"exchanger": ["X", "X", "CaX2"]}, "X appears more than once in EXCHANGE 3"),
+        ({"cec": [1, 1, 1]}, "Unknown column"),
+    ])
+    def test_invalid_components(self, change, match):
+        with pytest.raises(ValueError, match=match):
+            ExchangePhases(exchange_table().assign(**change))
+
+    @pytest.mark.parametrize("settings, options, match", [
+        (pd.DataFrame({"block": [3], "equilibrate": ["soln"]}), {},
+         "'equilibrate' for block 3 in ExchangePhases settings must be a solution number or 'none'"),
+        (None, {"equilibrate": 1.5}, "ExchangePhases option 'equilibrate' must be a solution number"),
+    ])
+    def test_invalid_equilibrate(self, settings, options, match):
+        with pytest.raises(ValueError, match=match):
+            ExchangePhases(exchange_table(), settings, **options)
+
+    @pytest.mark.parametrize("components", [
+        pd.DataFrame({"block": [3], "exchanger": ["X"], "m0": [0.087]}),
+        pd.DataFrame({"block": [3], "exchanger": ["X"], "phase": ["Goethite"],
+                      "phase_type": ["equilibrium_phase"], "per_mole": [0.3]}),
+    ])
+    def test_site_without_equilibrate_raises(self, tmp_path, components):
+        eq = EquilibriumPhases(pd.DataFrame({"block": [3], "phase": ["Goethite"], "si": [0.0],
+                                             "m0": [0.01]}), ic=3)
+        model = build_model(tmp_path, numbered_solutions(), eq)
+        model.set_exchange_phases(ExchangePhases(components, ic=3, equilibrate="none"))
+        with pytest.raises(ValueError, match=r"EXCHANGE 3 has equilibrate 'none' but lists the "
+                                             r"exchange site\(s\) \['X'\].*e.g. NaX or CaX2"):
+            model.generate_phreeqc_script()
+
+    def test_undefined_equilibrate_solution_raises(self, tmp_path):
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(ExchangePhases(exchange_table(), ic=3, equilibrate=1))
+        with pytest.raises(ValueError, match=r"EXCHANGE 3 equilibrates with undefined solution 1; "
+                                             r"defined solutions are \[10, 20\]"):
+            model.generate_phreeqc_script()
+
+    def test_set_equilibrate_solutions_rejected(self):
+        with pytest.raises(TypeError, match="takes 'equilibrate' in the settings table"):
+            ExchangePhases(exchange_table()).set_equilibrate_solutions([1, 1])
+
+    def test_missing_ic_raises(self, tmp_path):
+        model = build_model(tmp_path, numbered_solutions())
+        with pytest.raises(ValueError, match="ExchangePhases has no ic"):
+            model.set_exchange_phases(ExchangePhases(exchange_table()))
+
+    def test_ic_undefined_block_raises(self, tmp_path):
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(ExchangePhases(exchange_table(), ic=5))
+        with pytest.raises(ValueError, match=r"ExchangePhases ic refers to undefined block\(s\) \[5\]"):
+            model.initialize()
+
+    def test_externalio_warns(self, tmp_path):
+        # same exchangers in every block: the externalio layer files need each one in each block
+        components = pd.DataFrame({"block": [3, 7], "exchanger": ["X", "X"], "m0": [0.087, 0.1]})
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(ExchangePhases(components, ic=3))
+        model.config.reactive["externalio"] = True
+        with pytest.warns(UserWarning, match="not carried over: equilibrate 10 in EXCHANGE 3; "
+                                             "equilibrate 10 in EXCHANGE 7"):
+            model.initialize()
+
+    def test_dict_input_warns_and_rejects_settings(self):
+        with pytest.warns(DeprecationWarning, match="ExchangePhases: dict input is deprecated"):
+            exchanger = ExchangePhases({0: {"X": {"m0": 0.1}}})
+        assert exchanger.block_numbers is None
+        with pytest.raises(TypeError, match="settings and options require a components DataFrame"):
+            ExchangePhases({0: {"X": {"m0": 0.1}}}, equilibrate=1)
+
+
+# ==================== KineticPhases ====================
+
+def kinetic_table():
+    return pd.DataFrame({
+        "block": [2, 5],
+        "rate": ["Calcite", "Calcite"],
+        "m0": [1e-3, 2e-3],
+        "parm1": [1.0, 1.0],
+        "parm2": [0.6, 0.6],
+    })
+
+
+class TestKineticPhasesTable:
+
+    def test_blocks_parms_and_options(self, tmp_path):
+        table = kinetic_table().assign(formula=["CaCO3   1", np.nan], tol=[1e-8, np.nan])
+        settings = pd.DataFrame({"block": [5], "note": ["sand"], "step_divide": [100]})
+        kinetics = KineticPhases(table, settings, ic=np.array([[[2, 2, 5, 5]]]), step_divide=10)
+        assert kinetics.block_numbers == [2, 5]
+        components, sol_settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, sol_settings, ic=1))
+        model.set_phases(kinetics)
+        model.initialize()
+        assert script_blocks(open(model.phinp).read(), "KINETICS") == {
+            "KINETICS 2": ["Calcite", "-m0 1.00000e-03", "-parms 1.00000e+00 6.00000e-01",
+                           "-formula CaCO3 1", "-tol 1.00000e-08", "-step_divide 10.0"],
+            "KINETICS 5 sand": ["Calcite", "-m0 2.00000e-03", "-parms 1.00000e+00 6.00000e-01",
+                                "-step_divide 100.0"],
+        }
+
+    def test_integration_options(self, tmp_path):
+        settings = pd.DataFrame({"block": [2, 5], "runge_kutta": [6, np.nan],
+                                 "cvode": [np.nan, True], "cvode_steps": [np.nan, 200],
+                                 "cvode_order": [np.nan, 3]})
+        kinetics = KineticPhases(kinetic_table(), settings, ic=np.array([[[2, 2, 5, 5]]]),
+                                 step_divide=10, bad_step_max=500)
+        components, sol_settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, sol_settings, ic=1))
+        model.set_phases(kinetics)
+        model.initialize()
+        blocks = script_blocks(open(model.phinp).read(), "KINETICS")
+        assert blocks["KINETICS 2"][3:] == ["-step_divide 10.0", "-runge_kutta 6", "-bad_step_max 500"]
+        assert blocks["KINETICS 5"][3:] == ["-step_divide 10.0", "-bad_step_max 500", "-cvode true",
+                                            "-cvode_steps 200", "-cvode_order 3"]
+
+    @pytest.mark.parametrize("settings, options, match", [
+        ({"runge_kutta": [4, np.nan]}, {}, r"KINETICS 2: 'runge_kutta' must be one of \[1, 2, 3, 6\], got 4"),
+        ({"cvode_order": [9, np.nan], "cvode": [True, np.nan]}, {}, "'cvode_order' must be one of"),
+        ({"bad_step_max": [2.5, np.nan]}, {}, "'bad_step_max' must be a positive integer, got 2.5"),
+        ({"cvode_steps": [100, np.nan]}, {}, r"KINETICS 2: \['cvode_steps'\] need 'cvode' = True"),
+        (None, {"step_divide": -1}, "KineticPhases options: 'step_divide' must be positive"),
+        (None, {"cvode": "maybe"}, "Column 'cvode' must be True or False"),
+    ])
+    def test_invalid_integration_options(self, settings, options, match):
+        if settings is not None:
+            settings = pd.DataFrame({"block": [2, 5], **settings})
+        with pytest.raises(ValueError, match=match):
+            KineticPhases(kinetic_table(), settings, **options)
+
+    @pytest.mark.parametrize("settings, options", [
+        (pd.DataFrame({"block": [2], "steps": [3600]}), {}),
+        (None, {"steps": 60}),
+    ])
+    def test_steps_rejected(self, settings, options):
+        with pytest.raises(ValueError, match="'steps' is not supported: KINETICS -steps has no "
+                                             "effect in mf6rtm"):
+            KineticPhases(kinetic_table(), settings, **options)
+
+    def test_dict_steps_warns(self):
+        data = {0: {"Calcite": {"m0": 1.0, "parms": [1.0, 0.6], "steps": 3600}}}
+        with pytest.warns(UserWarning, match=r"'steps' given for \['Calcite'\]: KINETICS -steps "
+                                             "has no effect"):
+            KineticPhases(data)
+
+    def test_padding_keeps_parameters(self):
+        table = pd.DataFrame({"block": [1, 2], "rate": ["Calcite", "Orgc_sed"], "m0": [1.0, 10.0],
+                              "parm1": [1.0, 9.5e-10], "parm2": [0.6, np.nan],
+                              "formula": [np.nan, "Orgc_sed -1.0 C 1.0"]})
+        kinetics = KineticPhases(table)
+        assert kinetics.data[0]["Orgc_sed"] == {"m0": 0.0, "parms": [9.5e-10],
+                                                "formula": "Orgc_sed -1.0 C 1.0"}
+        assert kinetics.data[1]["Calcite"] == {"m0": 0.0, "parms": [1.0, 0.6]}
+
+    @pytest.mark.parametrize("change, match", [
+        ({"m0": [np.nan, 1.0]}, "Empty 'm0' for Calcite in KINETICS 2"),
+        ({"parm1": [np.nan, 1.0]}, "Calcite in KINETICS 2: parm columns must be filled from parm1"),
+        ({"parm3": [1.0, 1.0], "parm2": [0.6, 0.6]}, None),
+        ({"rate": ["Calcite", np.nan]}, "Empty 'rate'"),
+        ({"m0": ["lots", 1.0]}, "'m0' for Calcite in KINETICS 2 must be a number"),
+    ])
+    def test_invalid_components(self, change, match):
+        if match is None:
+            KineticPhases(kinetic_table().assign(**change))
+            return
+        with pytest.raises(ValueError, match=match):
+            KineticPhases(kinetic_table().assign(**change))
+
+    def test_parm_columns_without_gaps(self):
+        with pytest.raises(ValueError, match=r"parm1, parm2, \.\.\. without gaps, got \['parm1', 'parm3'\]"):
+            KineticPhases(kinetic_table().drop(columns="parm2").assign(parm3=[1.0, 1.0]))
+
+    def test_missing_ic_raises(self, tmp_path):
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1))
+        with pytest.raises(ValueError, match=r"KineticPhases has no ic: .* before set_phases\(\)"):
+            model.set_phases(KineticPhases(kinetic_table()))
+
+    def test_externalio_warns(self, tmp_path):
+        table = kinetic_table().assign(parm1=[1.0, 2.0], tol=[1e-8, np.nan])
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1))
+        model.set_phases(KineticPhases(table, ic=np.array([[[2, 2, 5, 5]]]), step_divide=10))
+        model.config.reactive["externalio"] = True
+        with pytest.warns(UserWarning, match="not carried over: parms of blocks other than the first "
+                                             "for Calcite; tol for Calcite; step_divide"):
+            model.initialize()
+
+    def test_dict_input_warns(self):
+        with pytest.warns(DeprecationWarning, match="KineticPhases: dict input is deprecated"):
+            kinetics = KineticPhases({1: {"Calcite": {"m0": 1.0, "parms": [1.0]}}})
+        assert kinetics.block_numbers is None
+
+    def test_parse_kinetics_dataframe_deprecated(self):
+        old = pd.DataFrame({"phase": ["Calcite"], "m0": [4.0], "parm1": [100.0], "num": [1]})
+        with pytest.warns(DeprecationWarning, match="parse_kinetics_dataframe is deprecated"):
+            utils.parse_kinetics_dataframe(old)
+
+
+# ==================== SurfacePhases ====================
+
+def surface_table():
+    return pd.DataFrame({
+        "block": [4, 4],
+        "surface": ["Hfo_w", "Hfo_s"],
+        "sites": [2e-3, 5e-5],
+        "area": [600.0, np.nan],
+        "mass": [1.0, np.nan],
+    })
+
+
+class TestSurfacePhasesTable:
+
+    def test_direct_lines_and_options(self, tmp_path):
+        settings = pd.DataFrame({"block": [4], "note": ["hfo"], "sites_units": ["absolute"]})
+        surfaces = SurfacePhases(surface_table(), settings, ic=4, no_edl=True)
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_phases(surfaces)
+        model.initialize()
+        assert script_blocks(open(model.phinp).read(), "SURFACE") == {
+            "SURFACE 4 hfo": ["-equilibrate 10", "-sites_units absolute", "-no_edl",
+                              "Hfo_w 2.00000e-03 6.00000e+02 1.00000e+00", "Hfo_s 5.00000e-05"]}
+
+    def test_related_to_phase(self, tmp_path):
+        components = pd.DataFrame({"block": [1], "surface": ["Hfo_w"], "phase": ["Goethite"],
+                                   "phase_type": ["equilibrium_phase"], "per_mole": [0.2],
+                                   "area_per_mole": [600.0]})
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Goethite"], "si": [0.0],
+                                             "m0": [0.01]}), ic=1)
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1), eq)
+        model.set_phases(SurfacePhases(components, ic=1, equilibrate=2))
+        model.initialize()
+        assert script_blocks(open(model.phinp).read(), "SURFACE") == {
+            "SURFACE 1": ["-equilibrate 2",
+                          "Hfo_w Goethite equilibrium_phase 2.00000e-01 6.00000e+02"]}
+
+    def test_related_phase_checks(self, tmp_path):
+        components = pd.DataFrame({"block": [1], "surface": ["Hfo_w"], "phase": ["Goethite"],
+                                   "phase_type": ["equilibrium_phase"], "per_mole": [0.2],
+                                   "area_per_mole": [600.0]})
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1))
+        model.set_phases(SurfacePhases(components, ic=1))
+        with pytest.raises(ValueError, match="Hfo_w in SURFACE 1 is related to Goethite, but "
+                                             "EQUILIBRIUM_PHASES 1 is not defined"):
+            model.generate_phreeqc_script()
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1, 2], "phase": ["Goethite", "Goethite"],
+                                             "si": [0.0, 0.0], "m0": [0.01, 0.1]}),
+                               ic=np.array([[[1, 2, 1, 1]]]))
+        model.set_equilibrium_phases(eq)
+        with pytest.raises(ValueError, match=r"cells with SURFACE 1 have EquilibriumPhases ic \[2\]"):
+            model.initialize()
+
+    @pytest.mark.parametrize("change, match", [
+        ({"mass": [np.nan, np.nan]}, "Hfo_w in SURFACE 4: give 'area' and 'mass' together"),
+        ({"sites": [np.nan, 5e-5]}, r"Hfo_w in SURFACE 4: give 'sites', or 'phase'"),
+        ({"area_per_mole": [600.0, np.nan]}, "'area_per_mole' needs 'phase'"),
+        ({"phase": ["Goethite", np.nan]}, r"give either \['sites', 'area', 'mass'\] or 'phase'"),
+    ])
+    def test_invalid_components(self, change, match):
+        with pytest.raises(ValueError, match=match):
+            SurfacePhases(surface_table().assign(**change))
+
+    @pytest.mark.parametrize("options, match", [
+        ({"no_edl": True, "donnan": True}, r"give only one of .* got \['no_edl', 'donnan'\]"),
+        ({"only_counter_ions": True}, "'only_counter_ions' needs 'diffuse_layer' or 'donnan'"),
+        ({"sites_units": "moles"}, "'sites_units' must be one of"),
+    ])
+    def test_invalid_options(self, options, match):
+        with pytest.raises(ValueError, match=match):
+            SurfacePhases(surface_table(), **options)
+
+    @pytest.mark.parametrize("options, line", [
+        ({"diffuse_layer": True}, "-diffuse_layer"),
+        ({"diffuse_layer": 2e-8}, "-diffuse_layer 2.00000e-08"),
+        ({"donnan": "true", "only_counter_ions": True}, "-donnan"),
+    ])
+    def test_diffuse_layer_options(self, tmp_path, options, line):
+        surfaces = SurfacePhases(surface_table(), ic=4, **options)
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_phases(surfaces)
+        assert line in script_blocks(model.generate_phreeqc_script(), "SURFACE")["SURFACE 4"]
+
+    def test_invalid_thickness(self):
+        settings = pd.DataFrame({"block": [4], "diffuse_layer": [-1.0]})
+        with pytest.raises(ValueError, match="'diffuse_layer' for block 4 in SurfacePhases settings "
+                                             "must be True, False or a thickness in m, got -1.0"):
+            SurfacePhases(surface_table(), settings)
+
+    @pytest.mark.parametrize("table, options, match", [
+        (lambda t: t.assign(area=[np.nan, np.nan], mass=[np.nan, np.nan]), {},
+         r"Hfo_w in SURFACE 4: the first site of surface Hfo needs 'area' and 'mass' for the "
+         r"electrostatic model \(set no_edl = True"),
+        (lambda t: t.assign(area=[np.nan, np.nan], mass=[np.nan, np.nan]),
+         {"no_edl": True, "sites_units": "density"}, "needs 'area' and 'mass' for sites_units = density"),
+        (lambda t: pd.DataFrame({"block": [4], "surface": ["Hfo_w"], "phase": ["Goethite"],
+                                 "phase_type": ["equilibrium_phase"], "per_mole": [0.2]}),
+         {}, "needs 'area_per_mole'"),
+    ])
+    def test_first_site_needs_area(self, table, options, match):
+        with pytest.raises(ValueError, match=match):
+            SurfacePhases(table(surface_table()), **options)
+
+    def test_area_only_on_first_site(self):
+        # Hfo_s takes the area of Hfo_w; without the electrostatic model no area is needed
+        SurfacePhases(surface_table())
+        SurfacePhases(surface_table().assign(area=[np.nan, np.nan], mass=[np.nan, np.nan]), no_edl=True)
+
+    def test_set_options_rejected(self):
+        with pytest.raises(TypeError, match="takes its options in the settings table"):
+            SurfacePhases(surface_table()).set_options(["no_edl"])
+
+    def test_dict_input_warns(self):
+        with pytest.warns(DeprecationWarning, match="SurfacePhases: dict input is deprecated"):
+            surfaces = SurfacePhases({0: {"Hfo_w": [0.002, 600, 1]}})
+        assert surfaces.block_numbers is None
+
+    def test_surfaces_csv_to_dict_deprecated(self, tmp_path):
+        old = tmp_path / "surfaces.csv"
+        old.write_text("surface,site_name,switch,sites_mol,sp_area,num\n"
+                       "Hfo_w,Goethite,equilibrium_phase,0.2,600,1\n")
+        with pytest.warns(DeprecationWarning, match="surfaces_csv_to_dict is deprecated"):
+            utils.surfaces_csv_to_dict(old)
+
+    def test_dict_writer_writes_options_once(self):
+        script = utils.generate_surface_block({"Hfo_w": [0.002, 600, 1], "Hfo_s": [5e-5]}, 0,
+                                              options=["no_edl"])
+        assert script.count("-equilibrate") == 1
+        assert script.count("-no_edl") == 1
+
+
+class TestOtherBlocksCommon:
+
+    @pytest.mark.parametrize("cls, data", [
+        (KineticPhases, {1: {"Calcite": {"m0": 1.0}}}),
+        (SurfacePhases, {0: {"Hfo_w": [0.002]}}),
+    ])
+    def test_dict_input_rejects_settings(self, cls, data):
+        with pytest.raises(TypeError, match="settings and options require a components DataFrame"):
+            cls(data, pd.DataFrame({"block": [1], "note": ["a"]}))
+
+    @pytest.mark.parametrize("cls, table", [
+        (ExchangePhases, exchange_table), (KineticPhases, kinetic_table), (SurfacePhases, surface_table),
+    ])
+    def test_empty_tables_raise(self, cls, table):
+        with pytest.raises(ValueError, match=f"{cls.__name__} tables define no blocks"):
+            cls(table().iloc[0:0])
+
+    def test_kinetics_components_must_be_dataframe(self):
+        with pytest.raises(TypeError, match="KineticPhases components must be a pandas DataFrame"):
+            KineticPhases([1, 2])
+
+    def test_dict_kinetics_still_written(self, tmp_path):
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1))
+        with pytest.warns(DeprecationWarning):
+            kinetics = KineticPhases({1: {"Calcite": {"m0": 1e-3, "parms": [1.0, 0.6]}}})
+        kinetics.set_ic(1)
+        model.set_phases(kinetics)
+        assert script_blocks(model.generate_phreeqc_script(), "KINETICS") == {
+            "KINETICS 1": ["Calcite", "-m0 1.00000e-03", "-parms 1.00000e+00 6.00000e-01"]}
+
+    def test_externalio_warns_about_exchange_options(self, tmp_path):
+        components = pd.DataFrame({"block": [1, 1], "exchanger": ["X", "X2"],
+                                   "m0": [0.087, np.nan], "phase": [np.nan, "Goethite"],
+                                   "phase_type": [np.nan, "equilibrium_phase"],
+                                   "per_mole": [np.nan, 0.3]})
+        exchanger = ExchangePhases(components, ic=1, pitzer_exchange_gammas=True)
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1))
+        model.exchange_phases = exchanger
+        with pytest.warns(UserWarning, match=r"pitzer_exchange_gammas in EXCHANGE 1; exchangers "
+                                             r"related to a phase \(X2\) in EXCHANGE 1"):
+            model._warn_externalio_exchange_and_kinetics()
