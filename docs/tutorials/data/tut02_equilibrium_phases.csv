@@ -1,2 +1,2 @@
-phase,sat_index,conc_mol_lb,num
-Goethite,3.,2.7e-2,1
+block,phase,si,m0
+1,Goethite,3.0,2.7e-2
