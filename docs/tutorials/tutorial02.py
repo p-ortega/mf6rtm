@@ -79,76 +79,70 @@ wel_spd = {kper: [[(0, 0, 0), q]] for kper in range(nper)}
 # ## 2. Geochemistry — defining the reaction network
 #
 # mf6rtm mirrors PHREEQC's chemistry blocks as ``mup3d`` classes. Every input
-# type follows the same pattern: **load** the data (here from CSV via a
-# ``utils`` helper), **wrap** it in the matching class, and **place** it with
-# ``.set_ic(...)`` — an integer *zone number* for uniform chemistry, or a
-# ``(nlay, nrow, ncol)`` array of zone numbers for spatially varying chemistry.
-# The objects are attached to the ``Mup3d`` model in the next section.
+# type follows the same pattern: a **components** table with one row per
+# component per block and, optionally, a **settings** table with one row per
+# block, both read from CSV with ``pd.read_csv``. The ``block`` column gives the
+# block number written to the PHREEQC script (``SOLUTION 1``, ``EXCHANGE 2``),
+# and ``ic`` places the blocks on the grid: one block number for uniform
+# chemistry, or a ``(nlay, nrow, ncol)`` array of block numbers for spatially
+# varying chemistry. The objects are attached to the ``Mup3d`` model in the next
+# section.
 
 # %% [markdown]
-# **Solutions** — the aqueous waters (pH, pe, element totals), one per column.
-# Column ``1`` is the initial pore water (applied everywhere); columns ``2`` and
-# ``3`` are the dilute and oxidising inflow waters injected in periods 0 and 1.
+# **Solutions** — the aqueous waters (pH, pe, element totals). Solution ``1`` is
+# the initial pore water (applied everywhere); solutions ``2`` and ``3`` are the
+# dilute and oxidising inflow waters injected in periods 0 and 1. The settings
+# table gives each solution a description.
 
 # %%
-solutionsdf = pd.read_csv(os.path.join(DATA, "tut02_solutions.csv"),
-                          comment="#", index_col=0)
-solutions = utils.solution_df_to_dict(solutionsdf)
-solution = mup3d.Solutions(solutions)
-solution.set_ic(np.ones((nlay, nrow, ncol), dtype=float))
-solutionsdf
+sol_components = pd.read_csv(os.path.join(DATA, "tut02_solutions.csv"))
+sol_settings = pd.read_csv(os.path.join(DATA, "tut02_solution_settings.csv"))
+solution = mup3d.Solutions(sol_components, sol_settings, ic=1)
+sol_components.pivot(index="element", columns="block", values="conc")
 
 # %% [markdown]
 # **Exchange phases** — cation-exchange sites (PHREEQC ``EXCHANGE``). The column
-# is split into four zones with different exchanger amounts; the ``set_ic`` array
-# maps cells 0–3 → zone 1, 4–7 → zone 2, and so on.
-# ``set_equilibrate_solutions`` pre-equilibrates each zone's exchanger with the
-# given solution number before the run.
+# is split into four blocks with different exchanger amounts; the ``ic`` array
+# maps cells 0–3 → block 1, 4–7 → block 2, and so on. Each block is
+# pre-equilibrated with the first solution (the pore water) before the run;
+# give an ``equilibrate`` column or keyword to choose another solution.
 
 # %%
-excdf = pd.read_csv(os.path.join(DATA, "tut02_exchange.csv"), comment="#", index_col=0)
-excdf.columns = [0, 1, 2, 3]
-exchanger_dict = excdf.to_dict()
-for _z, subdict in exchanger_dict.items():
-    for key in subdict:
-        subdict[key] = {"m0": subdict[key]}
-exchanger = mup3d.ExchangePhases(exchanger_dict)
-
-exchanger_ic = np.ones((nlay, nrow, ncol), dtype=float)
+exchange_components = pd.read_csv(os.path.join(DATA, "tut02_exchange.csv"))
+exchanger_ic = np.ones((nlay, nrow, ncol), dtype=int)
 exchanger_ic[0, 0, :4] = 1
 exchanger_ic[0, 0, 4:8] = 2
 exchanger_ic[0, 0, 8:12] = 3
 exchanger_ic[0, 0, 12:] = 4
-exchanger.set_ic(exchanger_ic)
-exchanger.set_equilibrate_solutions([1, 1, 1, 1])
+exchanger = mup3d.ExchangePhases(exchange_components, ic=exchanger_ic)
+exchange_components.pivot(index="exchanger", columns="block", values="m0")
 
 # %% [markdown]
 # **Kinetic phases** — rate-controlled reactions (PHREEQC ``KINETICS``): pyrite
-# and organic-matter oxidation, the drivers of this experiment.
-# ``parse_kinetics_dataframe`` builds the per-phase parameter dict; ``set_ic(1)``
-# applies the same kinetics to every cell.
+# and organic-matter oxidation, the drivers of this experiment. ``parm1``,
+# ``parm2``, ... are the ``-parms`` of each rate, in order, and ``formula``
+# gives the reaction of the organic matter. ``ic=1`` applies the same kinetics
+# to every cell.
 
 # %%
-kin_df = pd.read_csv(os.path.join(DATA, "tut02_kinetic_phases.csv"))
-kin_phases = utils.parse_kinetics_dataframe(kin_df)
-kin_phases[1]["Orgc_sed"]["formula"] = "Orgc_sed -1.0 C 1.0"
-kinetics = mup3d.KineticPhases(kin_phases)
-kinetics.set_ic(1)
+kin_components = pd.read_csv(os.path.join(DATA, "tut02_kinetic_phases.csv"))
+kinetics = mup3d.KineticPhases(kin_components, ic=1)
+kin_components
 
 # %% [markdown]
 # **Equilibrium phases & surfaces** — ``EquilibriumPhases`` are minerals kept at
-# equilibrium each step (PHREEQC ``EQUILIBRIUM_PHASES``, here calcite);
-# ``SurfacePhases`` are surface-complexation sites (PHREEQC ``SURFACE``). Both are
-# uniform, so ``set_ic(1)``.
+# equilibrium each step (PHREEQC ``EQUILIBRIUM_PHASES``, here goethite);
+# ``SurfacePhases`` are surface-complexation sites (PHREEQC ``SURFACE``), here
+# ``Hfo_w`` sites on the goethite, with ``per_mole`` sites and
+# ``area_per_mole`` m² per mole of goethite. Both are uniform, so ``ic=1``.
 
 # %%
-eqp_df = pd.read_csv(os.path.join(DATA, "tut02_equilibrium_phases.csv"))
-equilibriums = mup3d.EquilibriumPhases(utils.parse_equilibriums_dataframe(eqp_df))
-equilibriums.set_ic(1)
+eqp_components = pd.read_csv(os.path.join(DATA, "tut02_equilibrium_phases.csv"))
+equilibriums = mup3d.EquilibriumPhases(eqp_components, ic=1)
 
-surfaces = mup3d.SurfacePhases(utils.surfaces_csv_to_dict(
-    os.path.join(DATA, "tut02_surfaces.csv")))
-surfaces.set_ic(1)
+surf_components = pd.read_csv(os.path.join(DATA, "tut02_surfaces.csv"))
+surfaces = mup3d.SurfacePhases(surf_components, ic=1)
+surf_components
 
 # %% [markdown]
 # ## 3. Build the `Mup3d` model and assign inflow chemistry

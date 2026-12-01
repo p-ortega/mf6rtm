@@ -337,6 +337,12 @@ def surfaces_csv_to_dict(csv_file, header=True):
     data : dict
         A dictionary with phase names as keys and lists of saturation indices and amounts as values.
     """
+    warnings.warn(
+        "surfaces_csv_to_dict is deprecated and will be removed in v1.0.0; "
+        "pass the DataFrame to mup3d.SurfacePhases (read the CSV with pd.read_csv) directly",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     import csv
 
     with open(csv_file, mode="r") as infile:
@@ -425,6 +431,12 @@ def parse_kinetics_dataframe(df, optional_fields=["formula", "steps"]):
             }
         }
     """
+    warnings.warn(
+        "parse_kinetics_dataframe is deprecated and will be removed in v1.0.0; "
+        "pass the DataFrame to mup3d.KineticPhases directly",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     df.columns = df.columns.str.strip()
 
     if optional_fields is None:
@@ -687,15 +699,13 @@ def generate_surface_block(surface_dict, i, equilibrate_solutions=1, options=[])
         The SURFACE block as a string.
     """
     script = f"SURFACE {i+1}\n"
+    # -equilibrate and the options apply to the whole block, so write them once
+    script += f"    -equilibrate {equilibrate_solutions}\n"
+    for option in options:
+        script += f"    -{option}\n"
     for name, values in surface_dict.items():
         script += f"    {name}"
         script += "    " + " ".join(f"{v}" for v in values) + "\n"
-        script += f"    -equilibrate {equilibrate_solutions}\n"
-        if len(options) > 0:
-            for i in range(len(options)):
-                script += f"    -{options[i]}\n"
-            # script += f"    -{options[i]}\n"
-        # script += f"    -no_edl\n"
     script += "END\n"
     return script
 

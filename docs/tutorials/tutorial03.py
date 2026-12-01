@@ -125,47 +125,33 @@ flopy.mf6.ModflowGwfgwt(sim, exgtype="GWF6-GWT6", exgmnamea="gwf", exgmnameb="tr
 # ## 3. Geochemistry — the pyrite reaction network
 #
 # The chemistry is identical to the classic tutorial (the ``mup3d`` classes are
-# workflow-agnostic): initial pore water (**Solutions**), four-zone cation
+# workflow-agnostic): initial pore water (**Solutions**), four-block cation
 # **ExchangePhases**, kinetic pyrite + organic matter (**KineticPhases**),
-# calcite (**EquilibriumPhases**) and surface complexation (**SurfacePhases**).
+# goethite (**EquilibriumPhases**) and surface complexation (**SurfacePhases**).
 
 # %%
-solutionsdf = pd.read_csv(os.path.join(DATA, "tut02_solutions.csv"),
-                          comment="#", index_col=0)
-solution = mup3d.Solutions(utils.solution_df_to_dict(solutionsdf))
-solution.set_ic(np.ones((nlay, nrow, ncol), dtype=float))
+solution = mup3d.Solutions(pd.read_csv(os.path.join(DATA, "tut02_solutions.csv")),
+                           pd.read_csv(os.path.join(DATA, "tut02_solution_settings.csv")),
+                           ic=1)
 
-# cation exchanger with four spatial zones
-excdf = pd.read_csv(os.path.join(DATA, "tut02_exchange.csv"), comment="#", index_col=0)
-excdf.columns = [0, 1, 2, 3]
-exchanger_dict = excdf.to_dict()
-for _z, subdict in exchanger_dict.items():
-    for key in subdict:
-        subdict[key] = {"m0": subdict[key]}
-exchanger = mup3d.ExchangePhases(exchanger_dict)
-exchanger_ic = np.ones((nlay, nrow, ncol), dtype=float)
+# cation exchanger with four blocks along the column; each block is
+# pre-equilibrated with the first solution (the pore water)
+exchanger_ic = np.ones((nlay, nrow, ncol), dtype=int)
 exchanger_ic[0, 0, :4] = 1
 exchanger_ic[0, 0, 4:8] = 2
 exchanger_ic[0, 0, 8:12] = 3
 exchanger_ic[0, 0, 12:] = 4
-exchanger.set_ic(exchanger_ic)
-exchanger.set_equilibrate_solutions([1, 1, 1, 1])
+exchanger = mup3d.ExchangePhases(pd.read_csv(os.path.join(DATA, "tut02_exchange.csv")),
+                                 ic=exchanger_ic)
 
 # kinetic pyrite + organic matter
-kin_df = pd.read_csv(os.path.join(DATA, "tut02_kinetic_phases.csv"))
-kin_phases = utils.parse_kinetics_dataframe(kin_df)
-kin_phases[1]["Orgc_sed"]["formula"] = "Orgc_sed -1.0 C 1.0"
-kinetics = mup3d.KineticPhases(kin_phases)
-kinetics.set_ic(1)
+kinetics = mup3d.KineticPhases(pd.read_csv(os.path.join(DATA, "tut02_kinetic_phases.csv")),
+                               ic=1)
 
 # equilibrium phases + surfaces
-eqp_df = pd.read_csv(os.path.join(DATA, "tut02_equilibrium_phases.csv"))
-equilibriums = mup3d.EquilibriumPhases(utils.parse_equilibriums_dataframe(eqp_df))
-equilibriums.set_ic(1)
-
-surfaces = mup3d.SurfacePhases(utils.surfaces_csv_to_dict(
-    os.path.join(DATA, "tut02_surfaces.csv")))
-surfaces.set_ic(1)
+equilibriums = mup3d.EquilibriumPhases(
+    pd.read_csv(os.path.join(DATA, "tut02_equilibrium_phases.csv")), ic=1)
+surfaces = mup3d.SurfacePhases(pd.read_csv(os.path.join(DATA, "tut02_surfaces.csv")), ic=1)
 
 # %% [markdown]
 # ## 4. Couple with `from_mf6` and set the per-period inflow
