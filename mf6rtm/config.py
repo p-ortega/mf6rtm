@@ -41,7 +41,7 @@ class MF6RTMConfig:
         List of time steps for reaction calculations.
     """
     # Config sections whose kwargs use the flat convention folded
-    _SECTION_PREFIXES = ("reactive_", "emulator_", "output_", "solver_")
+    _SECTION_PREFIXES = ("reactive_", "emulator_", "output_", "solver_", "ddmt_")
 
     def __init__(self, **kwargs):
         """Basic initialization."""
@@ -97,6 +97,9 @@ class MF6RTMConfig:
             "solver": {
                 "min_concentration": None,
                 "no_react_cells": None,
+            },
+            "ddmt": {
+                "immobile_yaml": None,  # relative to the model folder; set -> immobile water reacts
             },
         }
 

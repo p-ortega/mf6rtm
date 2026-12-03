@@ -83,6 +83,7 @@ docs/tutorials/*.ipynb
 !docs/tutorials/tutorial02.ipynb
 !docs/tutorials/tutorial03.ipynb
 !docs/tutorials/tutorial04.ipynb
+!docs/tutorials/tutorial05.ipynb
 docs/tutorials/_tutorial*/
 
 # PyBuilder
@@ -199,6 +200,7 @@ pyrightconfig.json
 /benchmark/ex5/mf6rtm
 /benchmark/ex7/mf6rtm
 /benchmark/ex8/mf6rtm
+/benchmark/ex10
 # jupytext --to py --execute output, written by autotest/test_notebooks.py
 /benchmark/ex*.py
 # get-modflow-fetched executables; keep the placeholder that marks the dir

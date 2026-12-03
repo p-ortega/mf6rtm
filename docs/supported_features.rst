@@ -12,6 +12,7 @@ Supported
 - **Workflows:** classic ``Mup3d`` and transport-first ``Mup3d.from_mf6``.  
 - **Transport options:** advection, dispersion and MST settings (including sorption, via ``set_mst_override``) copied from the template GWT model.  
 - **Boundary chemistry** (``ChemStress``): ``aux`` (via SSM), ``cnc``, ``src``.  
+- **Dual-domain (immobile water):** MF6 IST does the mobile-immobile exchange; ``set_ddmt`` reacts the immobile water with a second PhreeqcRM (output ``sout_immobile``). One IST package per transport model; ``from_mf6`` copies the IST of the template GWT model.  
 
 Use with caution
 ~~~~~~~~~~~~~~~~
@@ -23,7 +24,7 @@ Not supported
 
 - DISU grids.
 - "Flow then transport" runs (FMI).
-- Advanced transport packages: LKT, SFT, UZT, MWT, MVT, IST.
+- Advanced transport packages: LKT, SFT, UZT, MWT, MVT.
 - Multiple GWF models or model exchanges.
 - MF6 parallel (MPI) runs.
 

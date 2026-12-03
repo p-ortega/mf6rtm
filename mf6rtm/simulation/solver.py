@@ -13,6 +13,7 @@ from PIL import Image
 from mf6rtm import utils
 from mf6rtm.config import MF6RTMConfig
 from mf6rtm.io.externalio import SelectedOutput
+from mf6rtm.simulation.ddmt import ImmobileChemistry
 from mf6rtm.simulation.discretization import total_cells_in_grid
 from mf6rtm.simulation.mf6api import Mf6API
 from mf6rtm.simulation.phreeqcbmi import PhreeqcBMI
@@ -364,6 +365,10 @@ class Mf6RTM(object):
             _output_format = "hdf5"
         _sout_fname = "sout.h5" if _output_format == "hdf5" else "sout.csv"
         self.selected_output = SelectedOutput(self, sout_fname=_sout_fname, output_format=_output_format)
+        # dual-domain: MF6 IST exchanges, a second PhreeqcRM reacts the immobile water
+        immobile_yaml = self.config.ddmt.get("immobile_yaml")
+        self.ddmt = ImmobileChemistry(self, immobile_yaml) if immobile_yaml else None
+        self.selected_output_immobile = None
         self.set_emulator_training()
 
     def set_emulator_training(self) -> None:
@@ -538,6 +543,22 @@ class Mf6RTM(object):
 
         # get and write sout headers
         self.selected_output._write_sout_headers()
+        if self.ddmt is not None:
+            self._prepare_ddmt()
+
+    def _prepare_ddmt(self) -> None:
+        """Prepare the immobile chemistry and its selected output (sout_immobile, same format as sout, 1e30 without immobile water)."""
+        self.ddmt.prepare()
+        out = self.selected_output
+        fname = out.sout_fname.replace("sout", "sout_immobile", 1)
+        self.selected_output_immobile = SelectedOutput(
+            self, sout_fname=fname, output_format=out.output_format,
+            phreeqcbmi=self.ddmt.phreeqcbmi, mask=lambda: self.ddmt.mask,
+            empty_cells=lambda: self.ddmt.theta_im <= 0.0,
+        )
+        self.selected_output_immobile.get_selected_output_on = out.get_selected_output_on
+        self.selected_output_immobile._rm_sout_file()
+        self.selected_output_immobile._write_sout_headers()
 
     def _set_ctime(self) -> float:
         """Set the current time of the simulation from mf6api"""
@@ -558,6 +579,8 @@ class Mf6RTM(object):
         """Finalize the APIs"""
         self._finalize_mf6api()
         self._finalize_phreeqcrm()
+        if self.ddmt is not None:
+            self.ddmt.finalize()
 
     def _finalize_mf6api(self) -> None:
         """Finalize the mf6api"""
@@ -790,8 +813,11 @@ class Mf6RTM(object):
                 # solve reactions
                 # ctime is still the start of this MF6 step, so ctime + dt is its end
                 self.phreeqcbmi._solve_phreeqcrm(dt_react, diffmask=self.diffmask, time=ctime + dt)
-                dt_react = 0.0
                 mf6_conc_m3_array = self._transfer_array_to_mf6()
+                if self.ddmt is not None:
+                    # immobile water: CIMNEW -> PhreeqcRM -> CIMNEW, before MF6 finalizes the step
+                    self.ddmt.react(dt_react, ctime + dt)
+                dt_react = 0.0
 
                 self._set_conc_at_previous_kstep(mf6_conc_m3_array)
 
@@ -803,6 +829,9 @@ class Mf6RTM(object):
                 self.selected_output._update_selected_output()
                 # append current sout rows to file
                 self.selected_output._append_to_soutdf_file()
+                if self.selected_output_immobile is not None:
+                    self.selected_output_immobile._update_selected_output()
+                    self.selected_output_immobile._append_to_soutdf_file()
                 # Export ML target arrays if option is on
                 if self.ml_output:
                     self.selected_output.write_ml_arrays(

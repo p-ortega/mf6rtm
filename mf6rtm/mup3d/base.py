@@ -1234,6 +1234,26 @@ class Mup3d(object):
         self.config = MF6RTMConfig(**kwargs)
         return self.config
 
+    def set_ddmt(self, immobile_yaml: str | os.PathLike) -> dict:
+        """React the immobile water of the IST packages with a second PhreeqcRM.
+
+        Parameters
+        ----------
+        immobile_yaml : str or PathLike
+            PhreeqcRM YAML of the immobile water; stored relative to the model folder.
+
+        Returns
+        -------
+        dict
+            The ``ddmt`` section of the configuration.
+        """
+        assert self.wd is not None, "Model directory not specified"
+        path = Path(immobile_yaml)
+        if path.is_absolute():
+            path = Path(os.path.relpath(path, self.wd))
+        self.config.ddmt = {"immobile_yaml": path.as_posix()}
+        return self.config.ddmt
+
     def get_config(self):
         """Retrieve config object
 
@@ -1411,18 +1431,19 @@ class Mup3d(object):
         gwf = self._gwt_sim.get_model(gwf_name)
 
         # Warn once about GWT packages on the tracer model that won't be replicated.
-        # Advanced packages (LKT/MVT/UZT/SFT/MWT/IST) carry component-specific
+        # Advanced packages (LKT/MVT/UZT/SFT/MWT) carry component-specific
         # concentrations and need per-component re-equilibration — not a blind copy.
-        # TODO: add support for LKT, MVT, UZT, SFT, MWT, IST in a future release.
+        # IST is copied with CIM = the component's IC (replaced by set_ddmt's immobile water).
+        # TODO: add support for LKT, MVT, UZT, SFT, MWT in a future release.
         handled_pkg_types = {
-            'dis', 'disv', 'disu', 'adv', 'dsp', 'ic', 'mst', 'ssm', 'oc', 'cnc', 'src'
+            'dis', 'disv', 'disu', 'adv', 'dsp', 'ic', 'mst', 'ist', 'ssm', 'oc', 'cnc', 'src'
         }
         unhandled = {p.package_type for p in gwt_ref.packagelist} - handled_pkg_types
         for ptype in unhandled:
             warnings.warn(
                 f"GWT package '{ptype}' on the tracer model is not replicated to the "
                 "reactive GWT models. Advanced-transport packages "
-                "(LKT/MVT/UZT/SFT/MWT/IST) are not yet supported by from_mf6().",
+                "(LKT/MVT/UZT/SFT/MWT) are not yet supported by from_mf6().",
                 stacklevel=2,
             )
 
@@ -1534,6 +1555,11 @@ class Mup3d(object):
                 mst_kwargs.update(self._mst_overrides.get(component, {}))
                 flopy.mf6.ModflowGwtmst(gwt, filename=f"{component}.mst", **mst_kwargs)
 
+            # IST — immobile domain: parameters from reference, CIM = this component's IC
+            ist_refs = [p for p in gwt_ref.packagelist if p.package_type == 'ist']
+            for i, ist_ref in enumerate(ist_refs):
+                self._clone_ist(gwt, ist_ref, component, suffix=f"_{i}" if len(ist_refs) > 1 else "")
+
             # SSM — rebuilt from aux-type ChemStress objects only
             if aux_stresses:
                 sources = [[cs.packnme, 'AUX', component] for cs in aux_stresses]
@@ -1615,6 +1641,24 @@ class Mup3d(object):
             if tuple(row)[1] != ims_fname
         ]
         self._gwt_sim.name_file.solutiongroup.set_data(kept, 0)
+
+    def _clone_ist(self, gwt, ist_ref, component: str, suffix: str = "") -> None:
+        """Copy an IST package of the tracer GWT to a component GWT; CIM starts at the component's IC."""
+        ist_kwargs = {}
+        for attr in ('porosity', 'volfrac', 'zetaim', 'decay', 'decay_sorbed', 'bulk_density',
+                     'distcoef', 'sp2', 'first_order_decay', 'zero_order_decay', 'sorption', 'save_flows'):
+            pkg_attr = getattr(ist_ref, attr, None)
+            if pkg_attr is not None:
+                try:
+                    value = pkg_attr.get_data()
+                except Exception:
+                    continue
+                if value is not None:
+                    ist_kwargs[attr] = value
+        if ist_ref.cim_filerecord.get_data() is not None:
+            ist_kwargs['cim_filerecord'] = f"{component}{suffix}.cim"
+        flopy.mf6.ModflowGwtist(gwt, cim=self.sconc[component], filename=f"{component}{suffix}.ist",
+                                pname=f"ist{suffix}", **ist_kwargs)
 
     def _clone_ims_settings(self, ims_template) -> dict:
         """Extract solver settings from an IMS package into a kwargs dict.

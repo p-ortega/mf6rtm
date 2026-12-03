@@ -586,3 +586,28 @@ class TestReadOutputVars:
         yrm.WriteYAMLDoc(fname)
 
         assert read_output_vars(fname) == []
+
+
+class TestEmptyCells:
+    """Cells without water (no immobile water in DDMT) are written as 1e30."""
+
+    def _sout(self, mock_mf6rtm, empty_cells):
+        mock_mf6rtm.nxyz = 3
+        mock_mf6rtm.ctime = 2.0
+        mock_mf6rtm._check_inactive_cells_exist.return_value = False
+        mock_mf6rtm.phreeqcbmi.GetSelectedOutput.return_value = np.array(
+            [0.0, 0.0, 0.0, 1, 2, 3, 7.0, 7.1, 7.2, 4.0, 4.1, 4.2])
+        so = SelectedOutput(mock_mf6rtm, empty_cells=empty_cells)
+        with patch("mf6rtm.io.externalio.grid_dimensions", return_value=(1, 1, 3)):
+            so._get_selected_output()
+        return so._current_soutdf
+
+    def test_empty_cells_are_1e30(self, mock_mf6rtm):
+        df = self._sout(mock_mf6rtm, lambda: np.array([False, True, False]))
+        np.testing.assert_allclose(df["pH"], [7.0, 1e30, 7.2])
+        np.testing.assert_allclose(df["time_d"], [2.0] * 3)
+        np.testing.assert_array_equal(df["cell"], [1, 2, 3])
+
+    def test_default_keeps_all_cells(self, mock_mf6rtm):
+        df = self._sout(mock_mf6rtm, None)
+        np.testing.assert_allclose(df["pH"], [7.0, 7.1, 7.2])
