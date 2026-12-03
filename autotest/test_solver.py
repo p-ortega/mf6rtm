@@ -1,6 +1,7 @@
 import numpy as np
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from mf6rtm.io.externalio import SelectedOutput
 from mf6rtm.simulation.solver import (
     Mf6RTM,
     get_conc_change_mask,
@@ -170,3 +171,38 @@ class TestLongestCommonSubstring:
 
     def test_case_sensitive(self):
         assert longest_common_substring(["GWT", "gwt"]) == ""
+
+
+class TestDdmtHooks:
+    """Test suite for the solver calling the DDMT hooks only when DDMT is on."""
+
+    def test_prepare_calls_ddmt(self):
+        mock = MagicMock()
+        mock.selected_output._check_sout_exist.return_value = False
+        Mf6RTM._prepare_to_solve(mock)
+        mock._prepare_ddmt.assert_called_once()
+
+    def test_prepare_without_ddmt(self):
+        mock = MagicMock()
+        mock.ddmt = None
+        mock.selected_output._check_sout_exist.return_value = False
+        Mf6RTM._prepare_to_solve(mock)
+        mock._prepare_ddmt.assert_not_called()
+
+    def test_finalize_calls_ddmt(self):
+        mock = MagicMock()
+        Mf6RTM._finalize(mock)
+        mock.ddmt.finalize.assert_called_once()
+
+    def test_immobile_output_file_and_mask(self):
+        mock = MagicMock()
+        mock.selected_output.sout_fname = "sout.csv"
+        mock.selected_output.output_format = "csv"
+        with patch.object(SelectedOutput, "_write_sout_headers"), patch.object(SelectedOutput, "_rm_sout_file"):
+            Mf6RTM._prepare_ddmt(mock)
+        immobile_output = mock.selected_output_immobile
+        assert immobile_output.sout_fname == "sout_immobile.csv"
+        assert immobile_output.phreeqcbmi is mock.ddmt.phreeqcbmi
+        assert immobile_output._mask() is mock.ddmt.mask
+        mock.ddmt.theta_im = np.array([0.1, 0.0])
+        np.testing.assert_array_equal(immobile_output._empty_cells(), [False, True])

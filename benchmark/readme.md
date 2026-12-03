@@ -30,6 +30,7 @@ These Jupyter Notebooks run classic, well-know reference models using this MF6RT
 6. **Example 6: Parkhurst and Appelo 2013 (PHREEQC-3 Example 11) Cation Exchange.** 3D variant of Cation Exchange with DISV grid
 7. **Example 7: Prommer and Post 2013 (PHT3D Example 9) Kinetic BTEX degradation with multiple electron acceptors.** A dissolved BTEX plume from an injection well in a homogeneous confined aquifer, degraded by Monod-type kinetics with the electron acceptors consumed in sequence.
 8. **Example 8: Prommer and Post 2013 (PHT3D Example 10) NAPL dissolution, degradation and geochemical response.** A BTEX NAPL source dissolves into a heterogeneous unconfined aquifer by first-order mass transfer; the dissolved plume degrades through kinetic oxidation coupled to near-equilibrium electron-accepting reactions.
+10. **Example 10: Reactions in the immobile water (dual-domain mass transfer).** 1D column in which MODFLOW 6 IST does the mobile-immobile exchange and a second PhreeqcRM instance reacts the immobile water (`set_ddmt`). Case 1: first-order Cl decay only in the immobile water vs. MODFLOW 6 IST with immobile decay. Case 2: kinetic calcite dissolution only in the immobile water vs. PHREEQC TRANSPORT with stagnant cells (run through PhreeqcRM, no PHREEQC executable needed), with a Ca and C mass balance from the MODFLOW 6 budget.
 
 ## Install Development Environment
 
