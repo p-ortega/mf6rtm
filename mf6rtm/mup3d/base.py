@@ -98,6 +98,8 @@ class Block:
         ----------
         eq_solutions
             List of equilibrium solution indices for each exchange phase.
+            Without it, each block equilibrates with the first solution,
+            with a warning.
 
         Returns
         -------
@@ -335,7 +337,8 @@ class ExchangePhases(Block):
             still accepted but deprecated.
         settings : pandas.DataFrame, optional
             One row per block: ``block`` and any of ``note``,
-            ``equilibrate`` and ``pitzer_exchange_gammas`` (bool).
+            ``equilibrate`` and ``pitzer_exchange_gammas`` (bool). See Notes
+            for how ``equilibrate`` is chosen.
         ic : int or ndarray, optional
             Block number(s) of the initial condition. It has no default:
             give it here or with ``set_ic()`` before
@@ -344,9 +347,8 @@ class ExchangePhases(Block):
             ``equilibrate`` and ``pitzer_exchange_gammas`` for all blocks; a
             block's settings row takes precedence. ``equilibrate`` is the
             solution number the exchanger is equilibrated with, or
-            ``"none"`` to keep the given composition. By default each block
-            equilibrates with the first solution (the lowest solution
-            number). An exchange site such as ``X`` (a species in
+            ``"none"`` to keep the given composition (see Notes). An
+            exchange site such as ``X`` (a species in
             ``EXCHANGE_MASTER_SPECIES``) has no composition, so it must be
             equilibrated: with ``"none"``, writing the PHREEQC script raises
             a ValueError. Give the exchanger with its cations instead, e.g.
@@ -358,6 +360,21 @@ class ExchangePhases(Block):
             If a table defines no blocks, has unknown or missing columns, a
             non-numeric value in a numeric column, a duplicate exchanger, or a
             line with neither ``m0`` nor a phase, or with both.
+
+        Notes
+        -----
+        Each block equilibrates as follows:
+
+        - in the settings table with a solution number: with that solution;
+        - in the settings table with ``none`` or an empty cell: not
+          equilibrated (no ``-equilibrate``, as in PHREEQC), even if the
+          ``equilibrate`` option is given. ``pd.read_csv`` also reads
+          ``None``, ``NA`` and ``null`` as empty cells;
+        - not in the settings table, or no ``equilibrate`` column, with the
+          ``equilibrate`` option: as the option says, with a warning;
+        - not in the settings table, or no ``equilibrate`` column, without
+          the option: with the first solution (the lowest solution number,
+          or solution 1 with dict solutions), with a warning.
         """
         if isinstance(components, dict):
             if settings is not None or options:
@@ -511,7 +528,8 @@ class SurfacePhases(Block):
             ``equilibrate``, ``sites_units`` (``absolute`` or ``density``),
             ``no_edl``, ``diffuse_layer``, ``donnan`` and
             ``only_counter_ions`` (bool). ``diffuse_layer`` and ``donnan``
-            also take the thickness of the diffuse layer in m.
+            also take the thickness of the diffuse layer in m. See Notes for
+            how ``equilibrate`` is chosen.
         ic : int or ndarray, optional
             Block number(s) of the initial condition. It has no default:
             give it here or with ``set_ic()`` before ``Mup3d.set_phases()``.
@@ -521,9 +539,7 @@ class SurfacePhases(Block):
             solution number the surface is equilibrated with, or ``"none"``
             to write no ``-equilibrate``: the sites then start in their
             neutral form (e.g. ``Hfo_wOH``) and react with the cell's
-            solution in the first step. By default each block equilibrates
-            with the first solution (the lowest solution number).
-            ``no_edl``, ``diffuse_layer`` and
+            solution in the first step (see Notes). ``no_edl``, ``diffuse_layer`` and
             ``donnan`` are alternatives; without any of them PHREEQC uses
             the generalized two-layer model. The CD-MUSIC and constant
             capacitance models are not supported.
@@ -537,6 +553,21 @@ class SurfacePhases(Block):
             conflicting options, or if the first binding site of a surface
             has no area when the electrostatic model (any model but
             ``no_edl``) or ``sites_units=density`` needs it.
+
+        Notes
+        -----
+        Each block equilibrates as follows:
+
+        - in the settings table with a solution number: with that solution;
+        - in the settings table with ``none`` or an empty cell: not
+          equilibrated (no ``-equilibrate``, as in PHREEQC), even if the
+          ``equilibrate`` option is given. ``pd.read_csv`` also reads
+          ``None``, ``NA`` and ``null`` as empty cells;
+        - not in the settings table, or no ``equilibrate`` column, with the
+          ``equilibrate`` option: as the option says, with a warning;
+        - not in the settings table, or no ``equilibrate`` column, without
+          the option: with the first solution (the lowest solution number,
+          or solution 1 with dict solutions), with a warning.
         """
         if isinstance(components, dict):
             if settings is not None or options:
@@ -1104,6 +1135,18 @@ class Mup3d(object):
             f"name as a string; got {type(add_charge_flag).__name__}"
         )
 
+    @staticmethod
+    def _equilibrate_source(block):
+        """Return where the solution of blocks without an ``equilibrate`` value comes from,
+        and how to change it, for ``tables.warn_default_equilibrate``."""
+        if getattr(block, "block_numbers", None) is None:
+            return ("the first solution, by default",
+                    "call set_equilibrate_solutions() to change this")
+        source = ("from the 'equilibrate' option" if "equilibrate" in block.keyword_options
+                  else "the first solution, by default")
+        return source, ("give 'equilibrate' in the settings table to change this: a solution "
+                        "number, or 'none'")
+
     def _related_phases(self):
         """Return ``{phase_type: {block: phases}}`` for EQUILIBRIUM_PHASES and KINETICS.
 
@@ -1123,9 +1166,14 @@ class Mup3d(object):
         """Check that cells with a related EXCHANGE or SURFACE block hold the same phase block.
 
         The number of sites of ``X Calcite equilibrium_phase 0.5`` in
-        ``EXCHANGE 3`` is set from the Calcite in ``EQUILIBRIUM_PHASES 3``;
-        PHREEQC does not change it for a cell whose minerals come from another
-        block, so such a cell must use ``EQUILIBRIUM_PHASES 3`` too.
+        ``EXCHANGE 3`` is set from the Calcite in ``EQUILIBRIUM_PHASES 3`` and
+        then changes by 0.5 times the change of the Calcite in the cell.
+        PHREEQC resets it to 0.5 times the cell's Calcite only when it rebuilds
+        its model (``build_min_exch`` in ``prep.cpp``), which depends on the
+        previous calculation, so in a cell with another EQUILIBRIUM_PHASES
+        block the sites may or may not match the cell's Calcite. SURFACE works
+        the same way (``build_min_surface``). Such a cell must use
+        ``EQUILIBRIUM_PHASES 3`` too.
         """
         columns = {"equilibrium_phase": (1, "EquilibriumPhases"),
                    "kinetic_reactant": (6, "KineticPhases")}
@@ -1260,6 +1308,7 @@ class Mup3d(object):
         # check if self.exchange_phases is not None
         if self.exchange_phases is not None:
             ex_numbers = getattr(self.exchange_phases, 'block_numbers', None)
+            defaulted = {}
             for i in self.exchange_phases.data.keys():
                 # Get the current   phases
                 if ex_numbers is None:
@@ -1276,22 +1325,32 @@ class Mup3d(object):
                                 **self.exchange_phases.settings.get(number, {})}
                     tables.check_related_blocks(phases, 'EXCHANGE', number, self._related_phases())
                     eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'EXCHANGE', number)
+                    if 'equilibrate' not in self.exchange_phases.settings.get(number, {}):
+                        defaulted.setdefault(eq_sol, []).append(number)
                     if eq_sol is None:
                         tables.check_exchange_sites(
                             phases, utils.get_compound_names(self.database, 'EXCHANGE_MASTER_SPECIES'),
                             number)
                     script += tables.exchange_block(number, phases, settings, eq_sol)
                     continue
-                assert self.exchange_phases.eq_solutions is not None, 'No equilibrate solutions defined'
-                assert isinstance(self.exchange_phases.eq_solutions, (list, np.ndarray)), "exchange_phases.eq_solutions must be a list or numpy array"
-                assert len(self.exchange_phases.data.keys()) == len(self.exchange_phases.eq_solutions), "Mismatch between number of exchangers and eq_solutions"
-                eq_sol = self.exchange_phases.eq_solutions[i]
-                if sol_numbers is not None and eq_sol not in sol_numbers:
-                    raise ValueError(
-                        f"ExchangePhases block {i + 1} equilibrates with undefined solution "
-                        f"{eq_sol}; defined solutions are {sol_numbers}")
+                # dict input: without set_equilibrate_solutions() each block
+                # equilibrates with the first solution, as for SURFACE
+                if self.exchange_phases.eq_solutions is None:
+                    eq_sol = tables.default_equilibrate(sol_numbers)
+                    defaulted.setdefault(eq_sol, []).append(i + 1)
+                else:
+                    assert isinstance(self.exchange_phases.eq_solutions, (list, np.ndarray)), "exchange_phases.eq_solutions must be a list or numpy array"
+                    assert len(self.exchange_phases.data.keys()) == len(self.exchange_phases.eq_solutions), \
+                        "Mismatch between number of exchangers and eq_solutions"
+                    eq_sol = self.exchange_phases.eq_solutions[i]
+                    if sol_numbers is not None and eq_sol not in sol_numbers:
+                        raise ValueError(
+                            f"ExchangePhases block {i + 1} equilibrates with undefined solution "
+                            f"{eq_sol}; defined solutions are {sol_numbers}")
                 # Handle the  EQUILIBRIUM_PHASES blocks
-                script += utils.handle_block(phases, utils.generate_exchange_block, i, equilibrate_solutions=self.exchange_phases.eq_solutions[i])
+                script += utils.handle_block(phases, utils.generate_exchange_block, i, equilibrate_solutions=eq_sol)
+            tables.warn_default_equilibrate('EXCHANGE', defaulted,
+                                            *self._equilibrate_source(self.exchange_phases))
 
         # check if self.kinetic_phases is not None
         if self.kinetic_phases is not None:
@@ -1317,6 +1376,7 @@ class Mup3d(object):
 
         if self.surfaces_phases is not None:
             surf_numbers = getattr(self.surfaces_phases, 'block_numbers', None)
+            defaulted = {}
             for i in self.surfaces_phases.data.keys():
                 # Get the current   phases
                 phases = self.surfaces_phases.data[i]
@@ -1330,6 +1390,8 @@ class Mup3d(object):
                                 **self.surfaces_phases.settings.get(number, {})}
                     tables.check_related_blocks(phases, 'SURFACE', number, self._related_phases())
                     eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'SURFACE', number)
+                    if 'equilibrate' not in self.surfaces_phases.settings.get(number, {}):
+                        defaulted.setdefault(eq_sol, []).append(number)
                     script += tables.surface_block(number, phases, settings, eq_sol)
                     continue
                 # Equilibrate each surface with its zone's solution (mirrors the
@@ -1337,7 +1399,8 @@ class Mup3d(object):
                 # were set (solution 1 for dict input, the first block number
                 # for table input).
                 if self.surfaces_phases.eq_solutions is None:
-                    eq_sol = 1 if sol_numbers is None else sol_numbers[0]
+                    eq_sol = tables.default_equilibrate(sol_numbers)
+                    defaulted.setdefault(eq_sol, []).append(i + 1)
                 else:
                     eq_sol = self.surfaces_phases.eq_solutions[i]
                     if sol_numbers is not None and eq_sol not in sol_numbers:
@@ -1345,6 +1408,8 @@ class Mup3d(object):
                             f"Surfaces block {i + 1} equilibrates with undefined solution "
                             f"{eq_sol}; defined solutions are {sol_numbers}")
                 script += utils.handle_block(phases, utils.generate_surface_block, i, equilibrate_solutions=eq_sol, options=self.surfaces_phases.options)
+            tables.warn_default_equilibrate('SURFACE', defaulted,
+                                            *self._equilibrate_source(self.surfaces_phases))
 
         # add end of line before postfix
         script += utils.endmainblock

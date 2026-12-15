@@ -1,5 +1,7 @@
 """Tests for table input to Solutions and EquilibriumPhases (#38, #90)."""
+import io
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -764,6 +766,58 @@ class TestExchangePhasesTable:
                                              r"exchange site\(s\) \['X'\].*e.g. NaX or CaX2"):
             model.generate_phreeqc_script()
 
+    def test_empty_equilibrate_cell_means_none(self, tmp_path):
+        # pd.read_csv reads None and NA as empty cells, which mean "none"
+        csv = io.StringIO("block,note,equilibrate\n3,sand,None\n7,clay,NA\n")
+        exchanger = ExchangePhases(exchange_table().assign(exchanger=["NaX", "KX", "CaX2"]),
+                                   pd.read_csv(csv), ic=3, equilibrate=20)
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(exchanger)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            blocks = script_blocks(model.generate_phreeqc_script(), "EXCHANGE")
+        assert blocks == {"EXCHANGE 3 sand": ["NaX 8.70000e-02", "KX 3.50000e-03"],
+                          "EXCHANGE 7 clay": ["CaX2 4.00000e-02"]}
+
+    def test_empty_equilibrate_cell_with_site_raises(self, tmp_path):
+        settings = pd.DataFrame({"block": [3, 7], "equilibrate": [np.nan, 10]})
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(ExchangePhases(exchange_table(), settings, ic=3))
+        with pytest.raises(ValueError, match=r"EXCHANGE 3 has equilibrate 'none' but lists the "
+                                             r"exchange site\(s\) \['X'\]"):
+            model.generate_phreeqc_script()
+
+    @pytest.mark.parametrize("settings, options, match", [
+        (None, {}, "EXCHANGE 3, 7 equilibrate with solution 10 (the first solution, by default)"),
+        (pd.DataFrame({"block": [3], "equilibrate": [10]}), {},
+         "EXCHANGE 7 equilibrates with solution 10 (the first solution, by default)"),
+        (pd.DataFrame({"block": [3], "note": ["sand"]}), {"equilibrate": 20},
+         "EXCHANGE 3, 7 equilibrate with solution 20 (from the 'equilibrate' option)"),
+        (None, {"equilibrate": "none"},
+         "EXCHANGE 3, 7 are not equilibrated (from the 'equilibrate' option)"),
+    ])
+    def test_equilibrate_not_in_settings_warns(self, tmp_path, settings, options, match):
+        exchanger = ExchangePhases(exchange_table().assign(exchanger=["NaX", "KX", "CaX2"]),
+                                   settings, ic=3, **options)
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_exchange_phases(exchanger)
+        with pytest.warns(UserWarning, match=re.escape(match) + ".*give 'equilibrate' in the "
+                                                                "settings table"):
+            model.generate_phreeqc_script()
+
+    def test_dict_input_defaults_to_first_solution(self, tmp_path):
+        with pytest.warns(DeprecationWarning):
+            exchanger = ExchangePhases({0: {"X": {"m0": 0.087}}})
+        exchanger.ic = 1
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1))
+        model.set_exchange_phases(exchanger)
+        with pytest.warns(UserWarning, match=r"EXCHANGE 1 equilibrates with solution 1 \(the first "
+                                             r"solution, by default\); call "
+                                             r"set_equilibrate_solutions\(\)"):
+            script = model.generate_phreeqc_script()
+        assert "-equilibrate 1" in script_blocks(script, "EXCHANGE")["EXCHANGE 1"]
+
     def test_undefined_equilibrate_solution_raises(self, tmp_path):
         model = build_model(tmp_path, numbered_solutions())
         model.set_exchange_phases(ExchangePhases(exchange_table(), ic=3, equilibrate=1))
@@ -955,6 +1009,29 @@ class TestSurfacePhasesTable:
         assert script_blocks(open(model.phinp).read(), "SURFACE") == {
             "SURFACE 4 hfo": ["-equilibrate 10", "-sites_units absolute", "-no_edl",
                               "Hfo_w 2.00000e-03 6.00000e+02 1.00000e+00", "Hfo_s 5.00000e-05"]}
+
+    def test_equilibrate_empty_cell_and_default(self, tmp_path):
+        table = pd.concat([surface_table(), surface_table().assign(block=5)], ignore_index=True)
+        csv = io.StringIO("block,note,equilibrate\n4,hfo,None\n")
+        model = build_model(tmp_path, numbered_solutions())
+        model.set_phases(SurfacePhases(table, pd.read_csv(csv), ic=4))
+        with pytest.warns(UserWarning, match=r"SURFACE 5 equilibrates with solution 10 \(the "
+                                             r"first solution, by default\)") as record:
+            blocks = script_blocks(model.generate_phreeqc_script(), "SURFACE")
+        assert not any("SURFACE 4" in str(w.message) for w in record)
+        assert blocks["SURFACE 4 hfo"][0] == "Hfo_w 2.00000e-03 6.00000e+02 1.00000e+00"
+        assert blocks["SURFACE 5"][0] == "-equilibrate 10"
+
+    def test_dict_input_default_warns(self, tmp_path):
+        with pytest.warns(DeprecationWarning):
+            surfaces = SurfacePhases({0: {"Hfo_w": [2e-3, 600.0, 1.0]}})
+        surfaces.ic = 1
+        components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, settings, ic=1))
+        model.set_phases(surfaces)
+        with pytest.warns(UserWarning, match=r"SURFACE 1 equilibrates with solution 1 .*call "
+                                             r"set_equilibrate_solutions\(\)"):
+            model.generate_phreeqc_script()
 
     def test_related_to_phase(self, tmp_path):
         components = pd.DataFrame({"block": [1], "surface": ["Hfo_w"], "phase": ["Goethite"],

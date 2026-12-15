@@ -6,7 +6,14 @@ DataFrames, plus keyword arguments for options shared by all blocks. Column
 names follow the PHREEQC 3 manual. The ``block`` column holds the block
 number written after the keyword (``SOLUTION 10``), and ``note`` is the
 description written after it. An empty cell (NaN) means the value is not
-given, so the field is left out of the script and PHREEQC uses its default.
+given: the block takes the keyword argument, if any, or else the default.
+For most fields the default is to leave the field out of the script, so
+that PHREEQC uses its own default.
+
+The exception is the ``equilibrate`` column of the EXCHANGE and SURFACE
+settings, where an empty cell means ``"none"``, because ``pd.read_csv``
+also reads ``None`` and ``NA`` as empty cells. See ``ExchangePhases`` and
+``SurfacePhases`` for how ``equilibrate`` is chosen.
 """
 
 import re
@@ -538,6 +545,40 @@ def read_equilibrate(options, block_settings, keyword):
                 values["equilibrate"], f"'equilibrate' for block {number} in {keyword} settings")
 
 
+def fill_empty_equilibrate(settings, block_settings):
+    """Read an empty ``equilibrate`` cell in a settings table as ``"none"``.
+
+    ``pd.read_csv`` reads ``None``, ``NA``, ``null`` and ``NaN`` as empty
+    cells, and a user who writes them means no ``-equilibrate``. Blocks that
+    are not in the settings table keep the option or the default.
+    """
+    if settings is None or "equilibrate" not in settings.columns:
+        return
+    for values in block_settings.values():
+        values.setdefault("equilibrate", "none")
+
+
+def default_equilibrate(solution_numbers):
+    """Return the first solution: the lowest solution number, or 1 for dict solutions."""
+    return 1 if solution_numbers is None else solution_numbers[0]
+
+
+def warn_default_equilibrate(keyword, defaulted, source, change):
+    """Warn which solution the blocks without an ``equilibrate`` value equilibrate with.
+
+    ``defaulted`` is ``{solution: [block numbers]}``; ``source`` says where
+    the solution comes from and ``change`` how to set it.
+    """
+    for solution, numbers in defaulted.items():
+        blocks = f"{keyword} {', '.join(map(str, numbers))}"
+        if solution is None:
+            what = f"{blocks} {'is' if len(numbers) == 1 else 'are'} not equilibrated"
+        else:
+            verb = "equilibrates" if len(numbers) == 1 else "equilibrate"
+            what = f"{blocks} {verb} with solution {solution}"
+        warnings.warn(f"{what} ({source}); {change}", UserWarning, stacklevel=3)
+
+
 def resolve_equilibrate(settings, solution_numbers, keyword, number):
     """Return the solution number a block equilibrates with, or None.
 
@@ -550,7 +591,7 @@ def resolve_equilibrate(settings, solution_numbers, keyword, number):
     if value == "none":
         return None
     if value is None:
-        return 1 if solution_numbers is None else solution_numbers[0]
+        return default_equilibrate(solution_numbers)
     if solution_numbers is not None and value not in solution_numbers:
         raise ValueError(f"{keyword} {number} equilibrates with undefined solution {value}; "
                          f"defined solutions are {solution_numbers}")
@@ -634,6 +675,7 @@ def read_exchange_tables(components, settings=None):
             read_related(given, name, "EXCHANGE", number, ("m0",))
     block_settings = read_settings(settings, EXCHANGE_SETTING_COLUMNS, (),
                                    "ExchangePhases settings", EXCHANGE_FLAGS)
+    fill_empty_equilibrate(settings, block_settings)
     read_equilibrate({}, block_settings, "ExchangePhases")
     block_numbers = finish_blocks(entries, block_settings, "ExchangePhases", "EXCHANGE",
                                   "no exchangers")
@@ -808,6 +850,7 @@ def read_surface_tables(components, settings=None):
                 raise ValueError(f"{where}: 'area_per_mole' needs 'phase'")
     block_settings = read_settings(settings, SURFACE_SETTING_COLUMNS, (),
                                    "SurfacePhases settings", SURFACE_FLAGS)
+    fill_empty_equilibrate(settings, block_settings)
     read_equilibrate({}, block_settings, "SurfacePhases")
     for number, values in block_settings.items():
         read_layers(values, f"for block {number} in SurfacePhases settings")

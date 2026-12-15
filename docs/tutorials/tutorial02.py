@@ -103,18 +103,19 @@ sol_components.pivot(index="element", columns="block", values="conc")
 # %% [markdown]
 # **Exchange phases** — cation-exchange sites (PHREEQC ``EXCHANGE``). The column
 # is split into four blocks with different exchanger amounts; the ``ic`` array
-# maps cells 0–3 → block 1, 4–7 → block 2, and so on. Each block is
-# pre-equilibrated with the first solution (the pore water) before the run;
-# give an ``equilibrate`` column or keyword to choose another solution.
+# maps cells 0–3 → block 1, 4–7 → block 2, and so on. The settings table
+# equilibrates each block with solution 1 (the pore water) before the run;
+# ``none`` keeps the composition as given.
 
 # %%
 exchange_components = pd.read_csv(os.path.join(DATA, "tut02_exchange.csv"))
+exchange_settings = pd.read_csv(os.path.join(DATA, "tut02_exchange_settings.csv"))
 exchanger_ic = np.ones((nlay, nrow, ncol), dtype=int)
 exchanger_ic[0, 0, :4] = 1
 exchanger_ic[0, 0, 4:8] = 2
 exchanger_ic[0, 0, 8:12] = 3
 exchanger_ic[0, 0, 12:] = 4
-exchanger = mup3d.ExchangePhases(exchange_components, ic=exchanger_ic)
+exchanger = mup3d.ExchangePhases(exchange_components, exchange_settings, ic=exchanger_ic)
 exchange_components.pivot(index="exchanger", columns="block", values="m0")
 
 # %% [markdown]
@@ -134,14 +135,16 @@ kin_components
 # equilibrium each step (PHREEQC ``EQUILIBRIUM_PHASES``, here goethite);
 # ``SurfacePhases`` are surface-complexation sites (PHREEQC ``SURFACE``), here
 # ``Hfo_w`` sites on the goethite, with ``per_mole`` sites and
-# ``area_per_mole`` m² per mole of goethite. Both are uniform, so ``ic=1``.
+# ``area_per_mole`` m² per mole of goethite, equilibrated with the pore water.
+# Both are uniform, so ``ic=1``.
 
 # %%
 eqp_components = pd.read_csv(os.path.join(DATA, "tut02_equilibrium_phases.csv"))
 equilibriums = mup3d.EquilibriumPhases(eqp_components, ic=1)
 
 surf_components = pd.read_csv(os.path.join(DATA, "tut02_surfaces.csv"))
-surfaces = mup3d.SurfacePhases(surf_components, ic=1)
+surf_settings = pd.read_csv(os.path.join(DATA, "tut02_surface_settings.csv"))
+surfaces = mup3d.SurfacePhases(surf_components, surf_settings, ic=1)
 surf_components
 
 # %% [markdown]
