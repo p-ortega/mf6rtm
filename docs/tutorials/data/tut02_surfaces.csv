@@ -1,2 +1,2 @@
-surface,site_name,switch,sites_mol,sp_area,num
-Hfo_w,Goethite,equilibrium_phase,2.000000e-001,6.000000e+002,1
+block,surface,phase,phase_type,per_mole,area_per_mole
+1,Hfo_w,Goethite,equilibrium_phase,0.2,600.0

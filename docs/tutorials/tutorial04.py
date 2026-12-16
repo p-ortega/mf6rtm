@@ -293,39 +293,43 @@ panels(cons_arrays, csel, "Conservative chloride tracer (no reactions), layer 2"
 # stoichiometry each step.
 
 # %%
-soldf = pd.DataFrame({1: aq, 2: inject})
-soldf.index.name = "var"
-soldf
+# components table: one row per element per solution (1 = aquifer, 2 = injected)
+sol_components = pd.concat(
+    [pd.DataFrame({"block": number, "element": water.index, "conc": water.to_numpy()})
+     for number, water in ((1, aq), (2, inject))],
+    ignore_index=True,
+)
+sol_components.pivot(index="element", columns="block", values="conc")
 
 # %%
-solution = mup3d.Solutions(utils.solution_df_to_dict(soldf))
-solution.set_ic(np.ones((nlay, ncpl), dtype=float))
+solution = mup3d.Solutions(sol_components, ic=1)
 
 # %%
+# the exchanger composition of layer 1, equilibrated with the aquifer water
+# (solution 1, the first solution)
 exdf = pd.read_csv(os.path.join(DATA, "tut04_ic_exchanger.csv"))
 ex1 = exdf[exdf["layer"] == 1]
 ex_names = {"Ca_ex": "CaX2", "Fe_ex": "FeX2", "K_ex": "KX",
             "Mg_ex": "MgX2", "Na_ex": "NaX"}
-zone = {ex_names[r["var"]]: {"m0": float(r["value"])} for _, r in ex1.iterrows()}
-exchanger = mup3d.ExchangePhases({0: zone})
-exchanger.set_ic(np.ones((nlay, ncpl), dtype=float))
-exchanger.set_equilibrate_solutions([1])
+exchanger = mup3d.ExchangePhases(
+    pd.DataFrame({"block": 1, "exchanger": ex1["var"].map(ex_names), "m0": ex1["value"]}),
+    ic=1,
+)
 
 surf = pd.read_csv(os.path.join(DATA, "tut04_ic_surfaces.csv"))
 s1 = surf[surf["layer"] == 1].set_index("var")["value"]
 por = 0.35
 fh = utils.concentration_volbulk_to_volwater(float(s1["Ferrihydrite"]), por)
 equilibriums = mup3d.EquilibriumPhases(
-    {1: {"Ferrihydrite": {"si": 0.0, "m0": fh}}})
-equilibriums.set_ic(1)
+    pd.DataFrame({"block": [1], "phase": ["Ferrihydrite"], "si": [0.0], "m0": [fh]}), ic=1)
 
 # Pyrite is the only kinetic phase, so it is the sole sink for the injected oxygen.
 py = utils.concentration_volbulk_to_volwater(float(s1["Pyrite"]), por)
-kin = {1: {
-    "Pyrite": {"m0": py, "parms": [16.0, 0.67, 0.5, -0.11]},
-}}
-kinetics = mup3d.KineticPhases(kin)
-kinetics.set_ic(1)
+kinetics = mup3d.KineticPhases(
+    pd.DataFrame({"block": [1], "rate": ["Pyrite"], "m0": [py],
+                  "parm1": [16.0], "parm2": [0.67], "parm3": [0.5], "parm4": [-0.11]}),
+    ic=1,
+)
 
 # %% [markdown]
 # ## 6. Wrap the same model with `from_mf6` and run reactively
