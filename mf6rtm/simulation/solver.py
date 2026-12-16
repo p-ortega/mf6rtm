@@ -543,7 +543,7 @@ class Mf6RTM(object):
 
         # get and write sout headers
         self.selected_output._write_sout_headers()
-        if self.ddmt is not None:
+        if self.ddmt is not None and self.reactive:
             self._prepare_ddmt()
 
     def _prepare_ddmt(self) -> None:
@@ -579,7 +579,7 @@ class Mf6RTM(object):
         """Finalize the APIs"""
         self._finalize_mf6api()
         self._finalize_phreeqcrm()
-        if self.ddmt is not None:
+        if self.ddmt is not None and self.reactive:
             self.ddmt.finalize()
 
     def _finalize_mf6api(self) -> None:

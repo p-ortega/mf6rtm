@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from unittest.mock import MagicMock
@@ -176,22 +178,23 @@ class TestReact:
 class TestStartingWater:
     """Test suite for the starting immobile water taken from the immobile YAML."""
 
-    def test_yaml_concentrations_written(self, capsys):
+    def test_yaml_concentrations_written(self):
         values = {"GWT_CL/IST_0/CIMNEW": [0.0] * 4, "GWT_CHARGE/IST_0/CIMNEW": [0.0] * 4}
         mock = _make_mock_mf6rtm(values=values)
         immobile = _make_immobile(mock)
         immobile.phreeqcbmi.GetConcentrations.return_value = np.array([2e-3] * 4 + [0.0] * 4)
-        immobile._set_starting_water()
+        with pytest.warns(UserWarning, match="IST CIM replaced"):
+            immobile._set_starting_water()
         np.testing.assert_allclose(mock.memory["GWT_CL/IST_0/CIMNEW"], [2.0] * 4)
-        assert "IST CIM replaced" in capsys.readouterr().out
 
-    def test_no_message_when_equal(self, capsys):
+    def test_no_message_when_equal(self):
         values = {"GWT_CL/IST_0/CIMNEW": [2.0] * 4, "GWT_CHARGE/IST_0/CIMNEW": [0.0] * 4}
         mock = _make_mock_mf6rtm(values=values)
         immobile = _make_immobile(mock)
         immobile.phreeqcbmi.GetConcentrations.return_value = np.array([2e-3] * 4 + [0.0] * 4)
-        immobile._set_starting_water()
-        assert "IST CIM replaced" not in capsys.readouterr().out
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            immobile._set_starting_water()
 
 
 class TestYamlPath:

@@ -22,6 +22,7 @@ Conventions
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -118,7 +119,7 @@ class ImmobileChemistry:
         current = self._read_cimnew()
         has_water = self.theta_im > 0.0
         if not np.allclose(current[:, has_water], start[:, has_water], rtol=1e-6, atol=1e-12):
-            print("DDMT: IST CIM replaced by the starting immobile water of the immobile YAML")
+            warnings.warn("DDMT: IST CIM replaced by the starting immobile water of the immobile YAML", stacklevel=2)
         self._write_cimnew(start)
 
     # ------------------------------------------------------------------ react
