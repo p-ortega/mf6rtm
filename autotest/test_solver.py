@@ -1,6 +1,8 @@
 import numpy as np
 from unittest.mock import MagicMock
 
+from mf6rtm import utils
+from mf6rtm.simulation.layout import read_layout
 from mf6rtm.simulation.solver import (
     Mf6RTM,
     get_conc_change_mask,
@@ -8,6 +10,8 @@ from mf6rtm.simulation.solver import (
     get_less_than_zero_idx,
     longest_common_substring,
 )
+
+from .test_layout import FakeMf6, memory
 
 
 def _make_mock_mf6rtm(reactive=True, timing='all', tsteps=None, kper=1, kstp=1):
@@ -170,3 +174,64 @@ class TestLongestCommonSubstring:
 
     def test_case_sensitive(self):
         assert longest_common_substring(["GWT", "gwt"]) == ""
+
+
+def _make_transfer_mock(packages=None, ncells=5):
+    """Mock Mf6RTM with two components (Cl, Charge) whose transport models hold `ncells` cells plus features."""
+    values = {}
+    for model, base in (("CL", 1.0), ("CHARGE", 2.0)):
+        values.update(memory(model, ncells, packages))
+        neq = len(values[f"{model}/X"])
+        values[f"{model}/X"] = base + np.arange(neq, dtype=float) / 10
+    mock = MagicMock()
+    mock.mf6api = FakeMf6(values)
+    mock.phreeqcbmi.components = ["Cl", "Charge"]
+    mock.phreeqcbmi.ncomps = 2
+    mock.component_model_dict = {"Cl": "CL", "Charge": "CHARGE"}
+    mock.nxyz = ncells
+    mock.layout = read_layout(mock.mf6api, ["CL", "CHARGE"])
+    mock.charge_offset = 0.5
+    mock.min_concentration = None
+    mock._check_previous_conc_exists.return_value = False
+    return mock
+
+
+class TestTransferWithFeatures:
+    """The coupling reads and writes only the grid-cell part of each transport model's X."""
+
+    PACKAGES = {"LKT-1": [6], "SFT-1": [7, 8], "MWT-1": [9]}
+
+    def test_read_takes_cells_only(self):
+        mock = _make_transfer_mock(self.PACKAGES)
+        _, conc = Mf6RTM._transfer_array_to_phreeqcrm(mock)
+        assert conc.shape == (2, 5)
+        np.testing.assert_allclose(conc[0], 1.0 + np.arange(5) / 10)
+        # charge offset is still removed
+        np.testing.assert_allclose(conc[1], 2.0 + np.arange(5) / 10 - 0.5)
+        sent = mock.phreeqcbmi.SetConcentrations.call_args[0][0]
+        assert len(sent) == 10
+
+    def test_write_keeps_feature_entries(self):
+        mock = _make_transfer_mock(self.PACKAGES)
+        before = {m: mock.mf6api.get_value(f"{m}/X") for m in ("CL", "CHARGE")}
+        reacted_l = np.concatenate([np.full(5, 0.003), np.full(5, 0.004)])  # mol/L
+        mock._get_cdlbl_vect.return_value = reacted_l.copy()
+        Mf6RTM._transfer_array_to_mf6(mock)
+        cl = mock.mf6api.get_value("CL/X")
+        charge = mock.mf6api.get_value("CHARGE/X")
+        assert len(cl) == 9 and len(charge) == 9
+        np.testing.assert_allclose(cl[:5], utils.concentration_l_to_m3(0.003))
+        np.testing.assert_allclose(charge[:5], utils.concentration_l_to_m3(0.004) + 0.5)
+        np.testing.assert_array_equal(cl[5:], before["CL"][5:])
+        np.testing.assert_array_equal(charge[5:], before["CHARGE"][5:])
+
+    def test_write_without_features_is_unchanged(self):
+        mock = _make_transfer_mock()
+        reacted_l = np.concatenate([np.linspace(0.001, 0.005, 5), np.linspace(0.002, 0.006, 5)])
+        mock._get_cdlbl_vect.return_value = reacted_l.copy()
+        returned = Mf6RTM._transfer_array_to_mf6(mock)
+        expected = utils.concentration_l_to_m3(reacted_l).reshape(2, 5)
+        expected[1] += 0.5
+        np.testing.assert_allclose(mock.mf6api.get_value("CL/X"), expected[0])
+        np.testing.assert_allclose(mock.mf6api.get_value("CHARGE/X"), expected[1])
+        np.testing.assert_allclose(returned, expected)
