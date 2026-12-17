@@ -3,6 +3,7 @@ inputs from layered txt files.
 """
 import os
 import re
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -537,11 +538,23 @@ class SelectedOutput:
         extension switches the format to HDF5.
     output_format : {'csv', 'hdf5'}, optional
         Output format. Default is ``"csv"``. HDF5 requires PyTables.
+    phreeqcbmi : PhreeqcBMI, optional
+        PhreeqcRM instance to read. Default is the mobile one of ``mf6rtm``.
+    mask : callable, optional
+        Returns the current reaction mask (0 = cell skipped). Default is the
+        mobile ``diffmask`` of ``mf6rtm``.
+    empty_cells : callable, optional
+        Returns a boolean array of cells without water (e.g. no immobile water).
+        Their output is written as 1e30.
     """
 
-    def __init__(self, mf6rtm, sout_fname: str = "sout.csv", output_format: str = "csv"):
+    def __init__(self, mf6rtm, sout_fname: str = "sout.csv", output_format: str = "csv",
+                 phreeqcbmi=None, mask: Callable[[], np.ndarray] | None = None,
+                 empty_cells: Callable[[], np.ndarray] | None = None):
         self.mf6rtm = mf6rtm
-        self.phreeqcbmi = mf6rtm.phreeqcbmi
+        self.phreeqcbmi = phreeqcbmi if phreeqcbmi is not None else mf6rtm.phreeqcbmi
+        self._mask = mask if mask is not None else (lambda: self.mf6rtm.diffmask)
+        self._empty_cells = empty_cells
         self.mf6api = mf6rtm.mf6api
         self.sout_fname = sout_fname
         if output_format == "csv" and sout_fname.endswith((".h5", ".hdf5")):
@@ -642,9 +655,13 @@ class SelectedOutput:
         sout = self.phreeqcbmi.GetSelectedOutput()
         sout = sout.reshape(-1, self.mf6rtm.nxyz)
 
-        if self.mf6rtm._check_inactive_cells_exist(self.mf6rtm.diffmask) and hasattr(self, "_sout_k"):
-            sout = self.__replace_inactive_cells_in_sout(sout, self.mf6rtm.diffmask)
+        mask = self._mask()
+        if self.mf6rtm._check_inactive_cells_exist(mask) and hasattr(self, "_sout_k"):
+            sout = self.__replace_inactive_cells_in_sout(sout, mask)
         self._sout_k = sout  # save sout to a private attribute
+        if self._empty_cells is not None:  # cells without water: 1e30, as MF6 writes inactive cells
+            sout = sout.copy()
+            sout[:, self._empty_cells()] = 1e30
         t = self.mf6rtm.ctime
         headers = list(self.phreeqcbmi.sout_headers)
         time_row = next((i for i, h in enumerate(headers) if "time" in h.lower()), None)
