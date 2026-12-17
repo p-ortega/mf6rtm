@@ -284,6 +284,6 @@ ax.legend(fontsize=8)
 #   MODFLOW budget lists the exchange as ``IMMOBILE_DOMAIN``.
 # - **Reactions in both waters.** Give the mobile ``Mup3d`` its own phases as
 #   usual; each water then reacts with its own PhreeqcRM.
-# - **Benchmark.** ``benchmark/ex10.ipynb`` compares the immobile reactions with
+# - **Benchmark.** ``benchmark/ex9.ipynb`` compares the immobile reactions with
 #   MODFLOW 6 IST decay and with PHREEQC stagnant cells, and closes the mass
 #   balance from the MODFLOW budget.
