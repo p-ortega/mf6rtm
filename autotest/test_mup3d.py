@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 
+from mf6rtm.simulation.layout import Layout
 from mf6rtm.simulation.solver import Mf6RTM
 from mf6rtm.mup3d.base import (
     Block,
@@ -740,6 +741,7 @@ class TestTransferArrayToPhreeqcRM:
         nxyz = len(next(iter(concs_by_component.values())))
         mock = MagicMock()
         mock.nxyz = nxyz
+        mock.layout = Layout(ncells=nxyz, neq=nxyz)
         mock.min_concentration = min_concentration
         mock.charge_offset = charge_offset
         mock.phreeqcbmi.ncomps = len(components)

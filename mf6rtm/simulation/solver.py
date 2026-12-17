@@ -14,6 +14,7 @@ from mf6rtm import utils
 from mf6rtm.config import MF6RTMConfig
 from mf6rtm.io.externalio import SelectedOutput
 from mf6rtm.simulation.discretization import total_cells_in_grid
+from mf6rtm.simulation.layout import check_no_removed_cells, read_layout
 from mf6rtm.simulation.mf6api import Mf6API
 from mf6rtm.simulation.phreeqcbmi import PhreeqcBMI
 
@@ -344,6 +345,9 @@ class Mf6RTM(object):
 
         # set discretization
         self.nxyz = total_cells_in_grid(self.mf6api)
+        # X holds the grid cells first, then one entry per lake, reach or well
+        self.layout = read_layout(self.mf6api, list(self.component_model_dict.values()))
+        check_no_removed_cells(self.layout, self.nxyz)
         # set time conversion factor
         self.set_time_conversion()
 
@@ -608,7 +612,10 @@ class Mf6RTM(object):
             concs = mf6_conc_m3_array[i]
             if component.lower() == "charge":
                 concs += self.charge_offset
-            self.mf6api.set_value(f"{gwt_model_name}/X", concs)
+            # send X at full length: feature entries go back as MODFLOW 6 computed them
+            x = self.mf6api.get_value(f"{gwt_model_name}/X")
+            x[self.layout.cells] = concs
+            self.mf6api.set_value(f"{gwt_model_name}/X", x)
 
         return mf6_conc_m3_array
 
@@ -649,7 +656,7 @@ class Mf6RTM(object):
         mf6_conc_m3_array = np.empty((self.phreeqcbmi.ncomps, self.nxyz), dtype=np.float64)
         for i, component in enumerate(self.phreeqcbmi.components):
             gwt_model_name = self.component_model_dict[component].upper()
-            concs = self.mf6api.get_value(f"{gwt_model_name}/X")
+            concs = self.mf6api.get_value(f"{gwt_model_name}/X")[self.layout.cells]
             if component.lower() == "charge":
                 concs -= self.charge_offset
             elif self.min_concentration is not None:
