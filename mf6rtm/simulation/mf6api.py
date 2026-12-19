@@ -98,10 +98,10 @@ class Mf6API(modflowapi.ModflowApi):
                 self.finalize_solve(sln)
             except:
                 pass
-        td = (datetime.now() - sol_start).total_seconds() / 60.0
+        td_sec = (datetime.now() - sol_start).total_seconds()
         print(
             f"{'Transport':<15} | {'Stress period:':<15} {stress_period:<5} | "
-            f"{'Time step:':<15} {time_step:<10} | {'Completed in :':<10}  {td//60:.0f} min {td%60:10.2e} sec"
+            f"{'Time step:':<15} {time_step:<10} | {'Completed in :':<10}  {td_sec//60:.0f} min {td_sec%60:10.2e} sec"
         )
 
     def _check_num_fails(self):

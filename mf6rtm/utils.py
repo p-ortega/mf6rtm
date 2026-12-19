@@ -3,6 +3,7 @@
 Unit conversions, PHREEQC input/script parsing and assembly, dataframe-to-dict
 helpers, and file/executable staging used across the package.
 """
+import copy
 import os
 import platform
 import re
@@ -160,7 +161,7 @@ def concentration_volbulk_to_volwater(conc_volbulk, porosity):
     conc_volwater = conc_volbulk * (1 / porosity)
     return conc_volwater
 
-def add_charge_flag_to_species_in_solution(script: str, species: list[str] = ["pH"]) -> str:
+def add_charge_flag_to_species_in_solution(script: str, species: list[str] | None = None) -> str:
     """Add the ``charge`` flag to species lines inside SOLUTION blocks.
 
     Parameters
@@ -176,24 +177,36 @@ def add_charge_flag_to_species_in_solution(script: str, species: list[str] = ["p
     str
         The modified script with ``charge`` appended to matching lines.
     """
+    if species is None:
+        species = ["pH"]
     lines = script.splitlines()
     modified_lines = []
 
     inside_solution = False
     for line in lines:
         stripped = line.strip()
+        code_part = stripped.split("#", 1)[0].strip()
+        tokens = code_part.split()
 
-        if stripped.upper().startswith("SOLUTION"):
+        if tokens and tokens[0].upper() == "SOLUTION":
             inside_solution = True
-        elif stripped.upper().startswith("END"):
+            modified_lines.append(line)
+            continue
+        elif tokens and tokens[0].upper() == "END":
             inside_solution = False
+            modified_lines.append(line)
+            continue
 
         # Only modify if we're inside a SOLUTION block
-        if inside_solution:
+        if inside_solution and tokens:
             for target in species:
-                if stripped.startswith(target):
-                    if "charge" not in stripped:
-                        line = line.rstrip() + " charge"
+                if tokens[0] == target:
+                    if not any(tok.lower() == "charge" for tok in tokens[1:]):
+                        if "#" in line:
+                            before, comment = line.split("#", 1)
+                            line = before.rstrip() + " charge #" + comment
+                        else:
+                            line = line.rstrip() + " charge"
                     break
 
         modified_lines.append(line)
@@ -622,13 +635,13 @@ def map_species_property_to_grid(data_dict, ic_array, species, property_key, blo
     Raises
     ------
     KeyError
-        If the species or property_key is missing in any zone where it's expected.
+        If the species is present in a zone but ``property_key`` is missing.
     """
     output = np.zeros_like(ic_array, dtype=float)
 
     for zone_idx, species_dict in data_dict.items():
         if species not in species_dict:
-            raise KeyError(f"Species '{species}' not found in block id {zone_idx}")
+            continue
         if property_key not in species_dict[species]:
             raise KeyError(f"Property '{property_key}' not found for species '{species}' in block id {zone_idx}")
 
@@ -683,7 +696,7 @@ def generate_exchange_block(phases_dict, i, equilibrate_solutions=1):
     script += "END\n"
     return script
 
-def generate_surface_block(surface_dict, i, equilibrate_solutions=1, options=[]):
+def generate_surface_block(surface_dict, i, equilibrate_solutions=1, options=None):
     """Generate a SURFACE block for PHREEQC input script
     Parameters
     ----------
@@ -693,11 +706,15 @@ def generate_surface_block(surface_dict, i, equilibrate_solutions=1, options=[])
         The block number.
     equilibrate_solutions : int, optional
         Solution number this surface is equilibrated with. Default is 1.
+    options : list of str, optional
+        Block-level SURFACE options (without leading ``-``). Default is None.
     Returns
     -------
     script : str
         The SURFACE block as a string.
     """
+    if options is None:
+        options = []
     script = f"SURFACE {i+1}\n"
     # -equilibrate and the options apply to the whole block, so write them once
     script += f"    -equilibrate {equilibrate_solutions}\n"
@@ -838,10 +855,14 @@ def generate_solution_block(species_dict, i, temp=25.0, water=1.0):
     script : str
         The SOLUTION block as a string.
     """
-    if isinstance(temp, (int, float)):
+    if isinstance(temp, (int, float, np.number)):
         t = str(float(temp))
-    elif isinstance(temp, list):
+    elif isinstance(temp, (list, tuple, np.ndarray)):
         t = f"{temp[i]}"
+    else:
+        raise TypeError(
+            f"temp must be a number or sequence of numbers, got {type(temp).__name__}"
+        )
     script = f"SOLUTION {i+1}\n"
     script += f"""   units mol/kgw
     water {water}
@@ -953,7 +974,12 @@ def get_indices(element, lst):
     return [i for i, x in enumerate(lst) if x == element]
 
 def fill_missing_minerals(data_dict):
-    """Fill missing minerals in all zones with zero parameters.
+    """Return a copy of ``data_dict`` with missing minerals filled across zones.
+
+    For missing entries, ``m0`` and ``si`` are filled with ``0.0`` while any
+    non-zeroable template fields (such as ``parms``, ``formula``, ``steps``, or
+    ``tol``) are deep-copied from the first zone that defines the mineral. The
+    input dictionary is not mutated.
 
     Parameters
     ----------
@@ -964,7 +990,7 @@ def fill_missing_minerals(data_dict):
     Returns
     -------
     dict
-        Updated dictionary with all minerals present in all zones.
+        New dictionary with all minerals present in all zones.
 
     Examples
     --------
@@ -976,32 +1002,28 @@ def fill_missing_minerals(data_dict):
     >>> filled[0]['Pyrite']  # Now exists with zeros
     {'m0': 0.0, 'si': 0.0}
     """
-    # Collect all unique minerals across all zones
-    all_minerals = set()
-    for zone_dict in data_dict.values():
-        all_minerals.update(zone_dict.keys())
+    filled = copy.deepcopy(data_dict)
 
-    # Collect all unique parameters for each mineral
-    mineral_params = {}
-    for zone_dict in data_dict.values():
+    # Collect first-seen parameter values for each mineral across all zones
+    mineral_defaults = {}
+    for zone_dict in filled.values():
         for mineral, params in zone_dict.items():
-            if mineral not in mineral_params:
-                mineral_params[mineral] = set(params.keys())
-            else:
-                mineral_params[mineral].update(params.keys())
+            defaults = mineral_defaults.setdefault(mineral, {})
+            for param, value in params.items():
+                if param not in defaults:
+                    defaults[param] = 0.0 if param in ("m0", "si") else value
 
-    # Fill in missing minerals and parameters
-    for zone_idx in data_dict.keys():
-        for mineral in all_minerals:
-            if mineral not in data_dict[zone_idx]:
-                # Mineral doesn't exist in this zone, add it with zeros
-                data_dict[zone_idx][mineral] = {
-                    param: 0.0 for param in mineral_params[mineral]
+    # Fill in missing minerals and parameters on the copied dictionary
+    for zone_dict in filled.values():
+        for mineral, defaults in mineral_defaults.items():
+            if mineral not in zone_dict:
+                zone_dict[mineral] = {
+                    param: copy.deepcopy(default_val)
+                    for param, default_val in defaults.items()
                 }
             else:
-                # Mineral exists, but check if all parameters are present
-                for param in mineral_params[mineral]:
-                    if param not in data_dict[zone_idx][mineral]:
-                        data_dict[zone_idx][mineral][param] = 0.0
+                for param, default_val in defaults.items():
+                    if param not in zone_dict[mineral]:
+                        zone_dict[mineral][param] = copy.deepcopy(default_val)
 
-    return data_dict
+    return filled
