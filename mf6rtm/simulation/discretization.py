@@ -46,7 +46,7 @@ def grid_dimensions(modflow_api: Mf6API) -> tuple[int, ...]:
     grid_type = modflow_api.grid_type.upper()
     try:
         return __DISCRETIZATION_FUNCTIONS[grid_type](modflow_api)
-    except KeyError or NotImplementedError:
+    except (KeyError, NotImplementedError):
         raise ValueError(f"Grid type '{grid_type}' is not yet supported.")
 
 

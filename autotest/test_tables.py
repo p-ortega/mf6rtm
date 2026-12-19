@@ -510,14 +510,13 @@ class TestEquilibriumPhasesTable:
 
     def test_settings_only_block_warns(self, tmp_path):
         eq_settings = pd.DataFrame({"block": [1, 4], "note": ["sand", "clay"]})
-        with pytest.warns(UserWarning, match=r"EquilibriumPhases block\(s\) \[4\] .* with every phase at m0 = 0"):
+        with pytest.warns(UserWarning, match=r"EquilibriumPhases block\(s\) \[4\] .* with no phases"):
             eq_phases = EquilibriumPhases(tut01_eq_table(), eq_settings, ic=1)
         assert eq_phases.block_numbers == [1, 4]
         components, settings = tut01_solution_tables()
         model = build_model(tmp_path, Solutions(components, settings, ic=1), eq_phases)
         blocks = script_blocks(model.generate_phreeqc_script(), "EQUILIBRIUM_PHASES")
-        assert sorted(blocks["EQUILIBRIUM_PHASES 4 clay"]) == [
-            "Calcite 0.00000e+00 0.00000e+00", "Dolomite 0.00000e+00 0.00000e+00"]
+        assert blocks["EQUILIBRIUM_PHASES 4 clay"] == []
 
     def test_empty_si_and_m0_warn(self):
         eq = tut01_eq_table().assign(si=[np.nan, 0.0], m0=[1.0, np.nan])
@@ -932,14 +931,13 @@ class TestKineticPhasesTable:
                                              "has no effect"):
             KineticPhases(data)
 
-    def test_padding_keeps_parameters(self):
+    def test_unlisted_rates_not_injected(self):
         table = pd.DataFrame({"block": [1, 2], "rate": ["Calcite", "Orgc_sed"], "m0": [1.0, 10.0],
                               "parm1": [1.0, 9.5e-10], "parm2": [0.6, np.nan],
                               "formula": [np.nan, "Orgc_sed -1.0 C 1.0"]})
         kinetics = KineticPhases(table)
-        assert kinetics.data[0]["Orgc_sed"] == {"m0": 0.0, "parms": [9.5e-10],
-                                                "formula": "Orgc_sed -1.0 C 1.0"}
-        assert kinetics.data[1]["Calcite"] == {"m0": 0.0, "parms": [1.0, 0.6]}
+        assert list(kinetics.data[0].keys()) == ["Calcite"]
+        assert list(kinetics.data[1].keys()) == ["Orgc_sed"]
 
     @pytest.mark.parametrize("change, match", [
         ({"m0": [np.nan, 1.0]}, "Empty 'm0' for Calcite in KINETICS 2"),

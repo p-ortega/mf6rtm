@@ -197,7 +197,7 @@ class MF6RTMConfig:
         >>> config.get_tsteps_for_period(1)
         [1, 10]
         """
-        return sorted([kstp for kp, kstp in self.reactive_tsteps if kp == kper])
+        return sorted([kstp for kp, kstp in self.reactive['tsteps'] if kp == kper])
 
     def is_reaction_tstep(self, kper: int, kstp: int) -> bool:
         """Check if reactions should be calculated at a specific time step.
@@ -222,11 +222,12 @@ class MF6RTMConfig:
         >>> config.is_reaction_tstep(1, 2)
         False
         """
-        if self.reactive_timing == 'all':
+        timing = self.reactive['timing']
+        if timing == 'all':
             return True
-        elif self.reactive_timing == 'user':
-            return (kper, kstp) in self.reactive_tsteps
-        elif self.reactive_timing == 'adaptive':
+        elif timing == 'user':
+            return any(kp == kper and ks == kstp for kp, ks in self.reactive['tsteps'])
+        elif timing == 'adaptive':
             # Placeholder for adaptive
             return True
         else:
@@ -382,9 +383,10 @@ class MF6RTMConfig:
         if 'emulator' in config_dict:
             emu_config = config_dict['emulator']
             kwargs['emulator'] = {
-                'training_data': emu_config.get('training_data', True),
-                'feature_variables': emu_config.get('feature_variables', None),
-                'target_variables': emu_config.get('target_variables', None)
+                **emu_config,
+                'training_data': emu_config.get('training_data', False),
+                'feature_variables': emu_config.get('feature_variables', []),
+                'target_variables': emu_config.get('target_variables', []),
             }
 
         if 'output' in config_dict:
@@ -396,17 +398,16 @@ class MF6RTMConfig:
         if 'solver' in config_dict:
             solver_config = config_dict['solver']
             kwargs['solver'] = {
+                **solver_config,
                 'min_concentration': solver_config.get('min_concentration', None),
                 'no_react_cells': solver_config.get('no_react_cells', None),
             }
-            # carry the diffmask threshold through the round-trip when set
-            if 'threshold' in solver_config:
-                kwargs['solver']['threshold'] = solver_config['threshold']
 
         # Flatten everything *except* known sections
-        remaining_dict = {k: v for k, v in config_dict.items() if k not in ['reactive', 'solver', 'output',
-                                                                            # 'emulator'
-                                                                            ]}
+        remaining_dict = {
+            k: v for k, v in config_dict.items()
+            if k not in ['reactive', 'emulator', 'solver', 'output']
+        }
         flattened = flatten_dict(remaining_dict)
 
         # Important: remove any reactive_* keys that may be left from TOML

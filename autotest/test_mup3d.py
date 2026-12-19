@@ -149,11 +149,11 @@ class TestEquilibriumPhases:
         assert 'Calcite' in eq_phases.names
         assert 'Gypsum' in eq_phases.names
     
-    @patch('mf6rtm.mup3d.base.utils.fill_missing_minerals')
-    def test_fill_missing_minerals_called(self, mock_fill, sample_equilibrium_data):
-        """Test that fill_missing_minerals is called."""
+    def test_unlisted_phases_not_injected(self, sample_equilibrium_data):
+        """Phases absent from a block are not injected with m0=0, si=0."""
         eq_phases = EquilibriumPhases(sample_equilibrium_data)
-        mock_fill.assert_called_once()
+        assert list(eq_phases.data[0].keys()) == ['Calcite']
+        assert list(eq_phases.data[1].keys()) == ['Gypsum']
 
 
 class TestKineticPhases:

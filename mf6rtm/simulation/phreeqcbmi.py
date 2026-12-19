@@ -98,7 +98,7 @@ class PhreeqcBMI(phreeqcrm.BMIPhreeqcRM):
         self.SetTimeStep(dt * 1.0 / self.GetTimeConversion())
 
         if self.sat_now is not None:
-            sat = self.sat_now
+            sat = self.sat_now.copy()
         else:
             sat = [1] * self.GetGridCellCount()
 
@@ -133,10 +133,10 @@ class PhreeqcBMI(phreeqcrm.BMIPhreeqcRM):
         self.SetScreenOn(False)  # pragma: no cover
         self.update()  # pragma: no cover
         self.SetScreenOn(True)  # pragma: no cover
-        td = (datetime.now() - sol_start).total_seconds() / 60.0
+        td_sec = (datetime.now() - sol_start).total_seconds()
         message = (
             f"{'Reactions':<15} | {'Stress period:':<15} {self.kper:<5} | "
-            f"{'Time step:':<15} {self.kstp:<10} | {'Completed in :':<10}  {td // 60:.0f} min {td % 60:10.2e} sec"
+            f"{'Time step:':<15} {self.kstp:<10} | {'Completed in :':<10}  {td_sec // 60:.0f} min {td_sec % 60:10.2e} sec"
         )
         self.LogMessage(message)
         print(message)
