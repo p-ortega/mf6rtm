@@ -3,13 +3,14 @@ inputs from layered txt files.
 """
 import os
 import re
+import warnings
 from typing import Callable
 
 import numpy as np
 import pandas as pd
 
 from mf6rtm.config import MF6RTMConfig
-from mf6rtm.io.yaml_reader import load_yaml_to_phreeqcrm, read_output_vars
+from mf6rtm.io.yaml_reader import load_yaml_to_phreeqcrm, read_initial_conditions, read_output_vars
 from mf6rtm.simulation.discretization import grid_dimensions, total_cells_in_grid
 from mf6rtm.simulation.mf6api import Mf6API
 from mf6rtm.utils import get_indices, output_vars
@@ -26,12 +27,25 @@ ic_position = {
 # PHREEQC top-level keyword classification used when regenerating _phinp.dat.
 # Matched against the EXACT first token of a column-0 keyword line (not startswith),
 # so e.g. SOLUTION != SOLUTION_SPECIES and EXCHANGE != EXCHANGE_SPECIES.
-_REGENERATED_KEYWORDS = {  # dropped from source; rebuilt per-cell from the config m0 files
-    "EQUILIBRIUM_PHASES", "PURE_PHASES", "KINETICS", "EXCHANGE",
+_REGENERATED_KEYWORDS = {  # rebuilt per cell from the source block of the cell, with m0 from the files
+    "EQUILIBRIUM_PHASES", "PURE_PHASES", "KINETICS", "EXCHANGE", "SURFACE",
+}
+_KEYWORD_ALIASES = {"PURE_PHASES": "EQUILIBRIUM_PHASES"}
+# regenerated keyword -> (config section with the m0 files, column in the PhreeqcRM
+# initial conditions), in the order the blocks are written: an EXCHANGE or SURFACE
+# related to a phase needs the EQUILIBRIUM_PHASES or KINETICS block of the same
+# number before it. SURFACE has no m0 files; it is copied per cell so that each
+# cell's SURFACE is related to the phases of that cell. A type without m0 files in
+# the config is copied per cell the same way.
+_REGENERATED_ORDER = {
+    "EQUILIBRIUM_PHASES": ("equilibrium_phases", 1),
+    "KINETICS": ("kinetic_phases", 6),
+    "EXCHANGE": ("exchange_phases", 2),
+    "SURFACE": (None, 3),
 }
 _SOLUTION_KEYWORDS = {"SOLUTION"}  # preserved verbatim
 _PRESERVED_REACTION_KEYWORDS = {  # reaction-state blocks we don't regenerate -> preserved verbatim
-    "SURFACE", "GAS_PHASE", "SOLID_SOLUTIONS", "REACTION",
+    "GAS_PHASE", "SOLID_SOLUTIONS", "REACTION",
     "REACTION_TEMPERATURE", "REACTION_PRESSURE", "MIX",
     "USE", "SAVE", "COPY", "TITLE",
 }
@@ -52,6 +66,95 @@ def _ends_with_end(lines):
         if line.strip():
             return line.strip().upper() == "END"
     return False
+
+
+def _is_number(token):
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _fmt_m0(value):
+    """Write m0 at full precision (the shortest text that reads back as the same float)."""
+    return repr(float(value))
+
+
+def _with_tokens(line, tokens):
+    """Rebuild a data line from tokens, keeping its indentation."""
+    indent = line[:len(line) - len(line.lstrip())]
+    return indent + " ".join(tokens) + "\n"
+
+
+def _rewrite_equilibrium_phases_line(line, m0):
+    """Put the m0 of a phase line ``name si [alternative] m0 [...]``.
+
+    m0 is the first number after si, since ``alternative`` is a formula or a
+    phase name. Lines of phases without a value, options and END are kept.
+    """
+    tokens = line.split()
+    if not tokens or tokens[0].startswith("-") or tokens[0] not in m0:
+        return line
+    value = _fmt_m0(m0[tokens[0]])
+    if len(tokens) < 2:
+        tokens.append("0.0")
+    for i in range(2, len(tokens)):
+        if _is_number(tokens[i]):
+            tokens[i] = value
+            break
+    else:
+        # no m0 in the line: insert it after si and alternative
+        at = 3 if len(tokens) > 2 and tokens[2].lower() not in ("dissolve_only",
+                                                                "precipitate_only") else 2
+        tokens.insert(at, value)
+    return _with_tokens(line, tokens)
+
+
+def _rewrite_exchange_line(line, m0):
+    """Put the moles of an exchanger line ``name moles``.
+
+    Lines related to a phase (``name phase phase_type per_mole``), options and
+    END are kept.
+    """
+    tokens = line.split()
+    if len(tokens) == 2 and tokens[0] in m0 and _is_number(tokens[1]):
+        return _with_tokens(line, [tokens[0], _fmt_m0(m0[tokens[0]])])
+    return line
+
+
+def _rewrite_kinetics_body(lines, m0):
+    """Put the ``-m0`` of each rate in the lines of a KINETICS block.
+
+    A rate starts at a line that is not an option (``-...``); a rate without
+    a ``-m0`` line gets one after its name.
+    """
+    out = []
+    rate, has_m0 = None, True
+
+    def close_rate():
+        if rate is not None and not has_m0:
+            name_at = rate_index
+            indent = out[name_at][:len(out[name_at]) - len(out[name_at].lstrip())]
+            out.insert(name_at + 1, f"{indent}    -m0 {_fmt_m0(m0[rate])}\n")
+
+    for line in lines:
+        tokens = line.split()
+        if not tokens or tokens[0].upper() == "END":
+            out.append(line)
+            continue
+        if not tokens[0].startswith("-"):
+            close_rate()
+            rate, has_m0 = (tokens[0], False) if tokens[0] in m0 else (None, True)
+            rate_index = len(out)
+            out.append(line)
+            continue
+        if tokens[0].lower() == "-m0" and rate is not None:
+            line = _with_tokens(line, [tokens[0], _fmt_m0(m0[rate])])
+            has_m0 = True
+        out.append(line)
+    close_rate()
+    return out
 
 
 class Regenerator:
@@ -225,11 +328,11 @@ class Regenerator:
         ic1 = ic1.reshape(7, self.nxyz).T
         ic1_phases = np.reshape(np.arange(1, self.nxyz + 1), self.nxyz)
 
-        phases = [i for i in self.config.keys() if 'phases' in i]
-
-        for phase in phases:
-            i = ic_position[phase]
-            ic1[:, i] = ic1_phases
+        # each cell now has its own regenerated block, numbered by the cell;
+        # a cell without a block in the source keeps -1
+        for keyword in self.regenerated_keywords:
+            col = _REGENERATED_ORDER[keyword][1]
+            ic1[:, col] = np.where(ic1[:, col] >= 0, ic1_phases, -1)
 
         ic1_flatten = ic1.flatten('F')
 
@@ -264,17 +367,19 @@ class Regenerator:
 
             DEFINITION blocks (KNOBS, RATES, PHASES, *_SPECIES, ...) at the top
             -> SOLUTION blocks (verbatim)
-            -> preserved reaction blocks (SURFACE/GAS_PHASE/SOLID_SOLUTIONS, verbatim)
-            -> per-cell phase blocks regenerated from the config m0 files
+            -> preserved reaction blocks (GAS_PHASE/SOLID_SOLUTIONS, verbatim)
+            -> per-cell EQUILIBRIUM_PHASES, KINETICS, EXCHANGE and SURFACE blocks
             -> OUTPUT blocks (SELECTED_OUTPUT/USER_PUNCH/PRINT, verbatim, exactly once)
 
-        Source EQUILIBRIUM_PHASES/KINETICS/EXCHANGE blocks are dropped because they are
-        rebuilt per cell from the config.
+        Source EQUILIBRIUM_PHASES/KINETICS/EXCHANGE/SURFACE blocks are rebuilt per cell: each cell
+        gets a copy of the block it uses in the initial conditions of the YAML file, with
+        every option kept and only ``m0`` replaced by the value in the external files.
         """
         script = self.read_phinp()
         blocks = self._split_into_blocks(script)
 
         definitions, solutions, preserved, output = [], [], [], []
+        self.source_blocks = {}
         for keyword, lines in blocks:
             if keyword is None:
                 # leading comments / preamble before the first keyword -> keep at top
@@ -282,7 +387,10 @@ class Regenerator:
                 continue
             category = self._classify_block(keyword)
             if category == "regenerated":
-                continue  # rebuilt from config below
+                # kept to be rebuilt per cell below
+                keyword = _KEYWORD_ALIASES.get(keyword, keyword)
+                self.source_blocks.setdefault(keyword, {})[self._block_number(lines[0])] = lines
+                continue
             elif category == "solution":
                 solutions.extend(lines)
             elif category == "preserved":
@@ -303,16 +411,35 @@ class Regenerator:
         new_script.extend(solutions)
         new_script.extend(preserved)
 
-        # Per-cell phase blocks regenerated from the config m0 files.
+        # Per-cell phase blocks: the source block of each cell with m0 from the files.
         block_generators = {
-            "equilibrium_phases": self.generate_equilibrium_phases_blocks,
-            "kinetic_phases": self.generate_kinetic_phases_blocks,
-            "exchange_phases": self.generate_exchange_phases_blocks,
+            "EQUILIBRIUM_PHASES": self.generate_equilibrium_phases_blocks,
+            "KINETICS": self.generate_kinetic_phases_blocks,
+            "EXCHANGE": self.generate_exchange_phases_blocks,
+            "SURFACE": self.generate_surface_blocks,
         }
-        for key in self.config.keys():
-            generator = block_generators.get(key)
-            if generator is not None:
-                new_script.extend(generator())
+        # Every type in the source is rebuilt per cell, so that a block related to a
+        # phase always uses the phases of its own cell. Only the types whose names are
+        # in the config (written by write_internal_parameters) have m0 files; the
+        # others keep the m0 of their source block.
+        self.regenerated_keywords = [k for k in _REGENERATED_ORDER if k in self.source_blocks]
+        # types used by some cell that have no m0 files (custom internals)
+        without_files = [k for k in self.regenerated_keywords
+                         if _REGENERATED_ORDER[k][0] is not None
+                         and _REGENERATED_ORDER[k][0] not in self.config
+                         and (self._original_ic()[:, _REGENERATED_ORDER[k][1]] >= 0).any()]
+        if without_files:
+            warnings.warn(
+                f"{', '.join(without_files)} not in mf6rtm.toml (internals of "
+                "write_internal_parameters): the m0 of these blocks comes from "
+                f"{self.phinp}, and external m0 files are not read",
+                UserWarning, stacklevel=2)
+        for keyword in self.regenerated_keywords:
+            new_script.extend(block_generators[keyword]())
+        if self.regenerated_keywords:
+            # One END for all per-cell blocks: with an END after each block, PHREEQC
+            # takes time that grows about with the square of the number of cells.
+            new_script.append("END\n")
 
         new_script.extend(output)
         # Guarantee every piece ends with a newline so adjacent blocks never merge
@@ -342,89 +469,121 @@ class Regenerator:
         self.regenerated_phinp = os.path.join(self.wd, filename)
         return self.regenerated_phinp
 
+    @staticmethod
+    def _block_number(header):
+        """Return the number on a keyword line (``EXCHANGE 3 clay`` -> 3); 1 if none."""
+        tokens = header.split()
+        if len(tokens) < 2:
+            return 1
+        try:
+            return int(tokens[1])
+        except ValueError:
+            raise ValueError(f"Cannot read a block number from '{header.strip()}'; "
+                             "externalio needs one number per block") from None
+
+    def _original_ic(self):
+        """Return the block numbers of each cell in the source YAML file, ``(nxyz, 7)``."""
+        if not hasattr(self, 'original_ic'):
+            self.original_ic = read_initial_conditions(self.yamlfile)
+        return self.original_ic
+
+    def _cell_m0(self, config_key):
+        """Return ``{name: m0 per cell}`` from the external files."""
+        if config_key is None:
+            return {}
+        self.add_m0_to_config()
+        m0 = self.config.get(config_key, {}).get('m0', {})
+        return {name: np.asarray(arr).flatten() for name, arr in m0.items() if arr is not None}
+
+    def _regenerate_blocks(self, keyword):
+        """Write one block per cell from the source block of the cell.
+
+        The cell keeps every line of its source block; only ``m0`` is replaced
+        by the value of the cell in the external files. The blocks have no
+        ``END``; ``generate_new_script`` writes one after all of them.
+        """
+        config_key, col = _REGENERATED_ORDER[keyword]
+        m0 = self._cell_m0(config_key)
+        sources = self.source_blocks.get(keyword, {})
+        numbers = self._original_ic()[:, col]
+        rewrite = {
+            "EQUILIBRIUM_PHASES": _rewrite_equilibrium_phases_line,
+            "EXCHANGE": _rewrite_exchange_line,
+            "SURFACE": lambda line, values: line,
+        }
+        blocks = []
+        for cell in range(self.nxyz):
+            number = int(numbers[cell])
+            if number < 0:
+                continue
+            if number not in sources:
+                raise ValueError(f"Cell {cell + 1} uses {keyword} {number}, which is not "
+                                 f"in {self.phinp}")
+            values = {name: arr[cell] for name, arr in m0.items()}
+            header, *body = sources[number]
+            tokens = header.split()
+            new_header = " ".join([keyword, str(cell + 1)] + tokens[2:]) + "\n"
+            if keyword == "KINETICS":
+                body = _rewrite_kinetics_body(body, values)
+            else:
+                body = [rewrite[keyword](line, values) for line in body]
+            # no END per block: all per-cell blocks form one simulation (see
+            # generate_new_script), since PHREEQC slows down with many simulations
+            body = [line for line in body if line.strip().upper() != "END"]
+            while body and not body[-1].strip():
+                body.pop()
+            blocks.append(new_header + "".join(body))
+        return blocks
+
     def generate_equilibrium_phases_blocks(self):
-        """Generate per-cell EQUILIBRIUM_PHASES blocks from the config.
+        """Generate per-cell EQUILIBRIUM_PHASES blocks.
 
         Returns
         -------
         list of str
-            One ``EQUILIBRIUM_PHASES`` block string per grid cell.
+            One ``EQUILIBRIUM_PHASES`` block per cell that has one: the source
+            block of the cell with ``m0`` from the external files.
         """
-        self.add_m0_to_config()
-        equilibrium_phases = self.config.get('equilibrium_phases', {})
-        blocks = []
-
-        n_phases = self.nxyz
-        for i_phase in range(1, n_phases+1):
-            block = f"EQUILIBRIUM_PHASES {i_phase}\n"
-            for nme in equilibrium_phases['names']:
-                si = equilibrium_phases.get('si', None).get(nme, None)
-                m0 = equilibrium_phases.get('m0', None).get(nme, None).flatten()
-                block += f"    {nme} {si:.5e} {m0[i_phase-1]:.5e}\n"
-            block += "END\n"
-            blocks.append(block)
-        self.equilibrium_phases_blocks = blocks
-        return blocks
+        self.equilibrium_phases_blocks = self._regenerate_blocks("EQUILIBRIUM_PHASES")
+        return self.equilibrium_phases_blocks
 
     def generate_kinetic_phases_blocks(self):
-        """Generate per-cell KINETICS blocks from the config.
+        """Generate per-cell KINETICS blocks.
 
         Returns
         -------
         list of str
-            One ``KINETICS`` block string per grid cell.
+            One ``KINETICS`` block per cell that has one: the source block of
+            the cell with ``-m0`` from the external files.
         """
-        self.add_m0_to_config()
-        kinetic_phases = self.config.get('kinetic_phases', {})
-        blocks = []
-
-        n_phases = self.nxyz
-        for i_phase in range(1, n_phases+1):
-            block = f"KINETICS {i_phase}\n"
-            for nme in kinetic_phases['names']:
-                # Get parameters for this kinetic phase
-                parms = kinetic_phases.get('parms', {}).get(nme, [])
-                m0 = kinetic_phases.get('m0', {}).get(nme, None).flatten()
-                # Start the kinetic phase line with name and initial moles
-                block += f"    {nme}\n"
-                block += f"        -m0 {m0[i_phase-1]:.5e}\n"
-                # Add parameters if they exist
-                if parms:
-                    parms_str = " ".join([f"{p:.5e}" for p in parms])
-                    block += f"        -parms {parms_str}\n"
-                # Add formula if it exists
-                formula = kinetic_phases.get('formula', {}).get(nme, None)
-                if formula:
-                    block += f"        -formula {formula}\n"
-            block += "END\n"
-            blocks.append(block)
-        self.kinetic_phases_blocks = blocks
-        return blocks
+        self.kinetic_phases_blocks = self._regenerate_blocks("KINETICS")
+        return self.kinetic_phases_blocks
 
     def generate_exchange_phases_blocks(self):
-        """Generate per-cell EXCHANGE blocks from the config.
+        """Generate per-cell EXCHANGE blocks.
 
         Returns
         -------
         list of str
-            One ``EXCHANGE`` block string per grid cell.
+            One ``EXCHANGE`` block per cell that has one: the source block of
+            the cell with the moles of each exchanger from the external files.
+            Exchangers related to a phase are kept as they are.
         """
-        self.add_m0_to_config()
-        exchange = self.config.get('exchange_phases', {})
-        blocks = []
+        self.exchange_blocks = self._regenerate_blocks("EXCHANGE")
+        return self.exchange_blocks
 
-        n_phases = self.nxyz
-        for i_phase in range(1, n_phases+1):
-            block = f"EXCHANGE {i_phase}\n"
-            for nme in exchange['names']:
-                m0 = exchange.get('m0', {}).get(nme, None).flatten()
-                block += f"    {nme} {m0[i_phase-1]:.5e}\n"
-            # Hard code equilibrate 1 as requested
-            block += "    -equilibrate 1\n"
-            block += "END\n"
-            blocks.append(block)
-        self.exchange_blocks = blocks
-        return blocks
+    def generate_surface_blocks(self):
+        """Generate per-cell SURFACE blocks.
+
+        Returns
+        -------
+        list of str
+            One ``SURFACE`` block per cell that has one: a copy of the source
+            block of the cell, so that a surface related to a phase uses the
+            EQUILIBRIUM_PHASES or KINETICS block of the same cell.
+        """
+        self.surface_blocks = self._regenerate_blocks("SURFACE")
+        return self.surface_blocks
 
     def read_external_files(self):
         """Read the external phase files required for regeneration.

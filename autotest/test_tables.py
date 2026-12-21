@@ -59,6 +59,34 @@ def build_model(wd, solutions, eq_phases=None, ncol=4):
     return model
 
 
+def regenerate(model):
+    """Run the externalio Regenerator on the files written by ``model.initialize()``.
+
+    It bypasses the MODFLOW 6 setup of ``Regenerator.__init__`` and returns the
+    Regenerator and the regenerated script.
+    """
+    from mf6rtm.config import MF6RTMConfig
+    from mf6rtm.io.externalio import Regenerator
+    reg = Regenerator.__new__(Regenerator)
+    reg.wd = str(model.wd)
+    reg.phinp = "phinp.dat"
+    reg.yamlfile = os.path.join(reg.wd, "mf6rtm.yaml")
+    reg.config = MF6RTMConfig.from_toml_file(os.path.join(reg.wd, "mf6rtm.toml")).to_dict()
+    reg.grid_shape = model.grid_shape
+    reg.nlay = model.nlay
+    reg.nxyz = model.nxyz
+    return reg, reg.generate_new_script()
+
+
+def phreeqc_accepts(script):
+    """Check that PHREEQC reads a script without errors."""
+    import phreeqcrm
+    rm = phreeqcrm.PhreeqcRM(1, 1)
+    rm.LoadDatabase(DATABASE)
+    status = rm.RunString(False, True, False, script)
+    assert status == 0, rm.GetErrorString()
+
+
 def script_blocks(script, keyword):
     """Return the lines of each ``keyword`` block, keyed by its header line."""
     blocks, current = {}, None
@@ -540,25 +568,34 @@ class TestEquilibriumPhasesTable:
         eq_phases = EquilibriumPhases(tut01_eq_table(), pd.DataFrame({"block": [1], "note": ["two\nlines"]}))
         assert eq_phases.settings == {1: {"note": "two lines"}}
 
-    def test_externalio_warns_about_options(self, tmp_path):
-        components, settings = tut01_solution_tables()
-        eq = tut01_eq_table().assign(constraint=[np.nan, "precipitate_only"])
-        model = build_model(tmp_path, Solutions(components, settings, ic=1),
-                            EquilibriumPhases(eq, ic=1))
-        model.config.reactive["externalio"] = True
-        with pytest.warns(UserWarning, match="externalio rewrites EQUILIBRIUM_PHASES"):
-            model.initialize()
-        assert os.path.exists(os.path.join(model.wd, "equilibrium_phases.Calcite.m0.layer1.txt"))
-
-    def test_externalio_warns_when_si_differs(self, tmp_path):
+    def test_externalio_keeps_each_block(self, tmp_path):
         components, settings = tut01_solution_tables()
         eq = tut01_eq_table()
-        eq = pd.concat([eq, eq.assign(block=2, si=[-0.5, 0.0])], ignore_index=True)
+        eq = pd.concat([eq, eq.assign(block=2, si=[-0.5, 0.0], m0=[2e-4, 0.0],
+                                      constraint=[np.nan, "precipitate_only"],
+                                      force_equality=[True, np.nan])], ignore_index=True)
         model = build_model(tmp_path, Solutions(components, settings, ic=1),
                             EquilibriumPhases(eq, ic=np.array([[[1, 1, 2, 2]]])))
         model.config.reactive["externalio"] = True
-        with pytest.warns(UserWarning, match="si differs between blocks for Calcite$"):
-            model.initialize()
+        model.initialize()
+        # edit the layer file: cell 4 gets more Calcite
+        path = os.path.join(model.wd, "equilibrium_phases.Calcite.m0.layer1.txt")
+        values = np.loadtxt(path)
+        values[3] = 5e-3
+        values[2] = 2.0000123456789012e-4  # e.g. a value calibrated by PEST
+        np.savetxt(path, values, fmt="%.17e")
+        reg, script = regenerate(model)
+        # the config holds only the names; si comes from each cell's block in phinp.dat
+        assert set(reg.config["equilibrium_phases"]) == {"names", "m0"}
+        blocks = script_blocks(script, "EQUILIBRIUM_PHASES")
+        assert blocks["EQUILIBRIUM_PHASES 1"] == ["Calcite 0.00000e+00 0.0001220625",
+                                                  "Dolomite 0.00000e+00 0.0"]
+        # m0 is written at full precision
+        assert blocks["EQUILIBRIUM_PHASES 3"] == ["Calcite -5.00000e-01 0.00020000123456789012",
+                                                  "-force_equality true",
+                                                  "Dolomite 0.00000e+00 0.0 precipitate_only"]
+        assert blocks["EQUILIBRIUM_PHASES 4"][0] == "Calcite -5.00000e-01 0.005"
+        phreeqc_accepts(script)
 
     def test_externalio_no_si_warning_when_equal(self, tmp_path):
         components, settings = tut01_solution_tables()
@@ -840,15 +877,41 @@ class TestExchangePhasesTable:
         with pytest.raises(ValueError, match=r"ExchangePhases ic refers to undefined block\(s\) \[5\]"):
             model.initialize()
 
-    def test_externalio_warns(self, tmp_path):
+    def test_externalio_keeps_each_block(self, tmp_path):
         # same exchangers in every block: the externalio layer files need each one in each block
-        components = pd.DataFrame({"block": [3, 7], "exchanger": ["X", "X"], "m0": [0.087, 0.1]})
+        components = pd.DataFrame({"block": [3, 7], "exchanger": ["NaX", "NaX"], "m0": [0.087, 0.1]})
+        settings = pd.DataFrame({"block": [3, 7], "equilibrate": [10, 20],
+                                 "pitzer_exchange_gammas": [np.nan, False]})
         model = build_model(tmp_path, numbered_solutions())
-        model.set_exchange_phases(ExchangePhases(components, ic=3))
+        model.set_exchange_phases(ExchangePhases(components, settings, ic=np.array([[[3, 3, 7, 7]]])))
         model.config.reactive["externalio"] = True
-        with pytest.warns(UserWarning, match="not carried over: equilibrate 10 in EXCHANGE 3; "
-                                             "equilibrate 10 in EXCHANGE 7"):
-            model.initialize()
+        model.initialize()
+        _, script = regenerate(model)
+        blocks = script_blocks(script, "EXCHANGE")
+        assert blocks["EXCHANGE 2"] == ["-equilibrate 10", "NaX 0.087"]
+        assert blocks["EXCHANGE 3"] == ["-equilibrate 20", "-pitzer_exchange_gammas false",
+                                        "NaX 0.1"]
+        phreeqc_accepts(script)
+
+    def test_externalio_keeps_related_exchanger(self, tmp_path):
+        components = pd.DataFrame({"block": [1, 1], "exchanger": ["NaX", "X"],
+                                   "m0": [0.01, np.nan], "phase": [np.nan, "Goethite"],
+                                   "phase_type": [np.nan, "equilibrium_phase"],
+                                   "per_mole": [np.nan, 0.3]})
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Goethite"], "si": [0.0],
+                                             "m0": [0.01]}), ic=1)
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1), eq)
+        model.set_exchange_phases(ExchangePhases(components, ic=1))
+        model.config.reactive["externalio"] = True
+        model.initialize()
+        _, script = regenerate(model)
+        assert script_blocks(script, "EXCHANGE")["EXCHANGE 4"] == [
+            "-equilibrate 1", "NaX 0.01", "X Goethite equilibrium_phase 3.00000e-01"]
+        # each cell's EXCHANGE is related to the EQUILIBRIUM_PHASES of the same cell,
+        # written before it
+        assert script.index("EQUILIBRIUM_PHASES 4") < script.index("EXCHANGE 4")
+        phreeqc_accepts(script)
 
     def test_dict_input_warns_and_rejects_settings(self):
         with pytest.warns(DeprecationWarning, match="ExchangePhases: dict input is deprecated"):
@@ -965,15 +1028,26 @@ class TestKineticPhasesTable:
         with pytest.raises(ValueError, match=r"KineticPhases has no ic: .* before set_phases\(\)"):
             model.set_phases(KineticPhases(kinetic_table()))
 
-    def test_externalio_warns(self, tmp_path):
+    def test_externalio_keeps_each_block(self, tmp_path):
         table = kinetic_table().assign(parm1=[1.0, 2.0], tol=[1e-8, np.nan])
-        components, settings = tut01_solution_tables()
-        model = build_model(tmp_path, Solutions(components, settings, ic=1))
-        model.set_phases(KineticPhases(table, ic=np.array([[[2, 2, 5, 5]]]), step_divide=10))
+        settings = pd.DataFrame({"block": [5], "cvode": [True]})
+        components, sol_settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(components, sol_settings, ic=1))
+        model.set_phases(KineticPhases(table, settings, ic=np.array([[[2, 2, 5, 5]]]),
+                                       step_divide=10))
         model.config.reactive["externalio"] = True
-        with pytest.warns(UserWarning, match="not carried over: parms of blocks other than the first "
-                                             "for Calcite; tol for Calcite; step_divide"):
-            model.initialize()
+        model.initialize()
+        path = os.path.join(model.wd, "kinetic_phases.Calcite.m0.layer1.txt")
+        values = np.loadtxt(path)
+        values[0] = 3e-3
+        np.savetxt(path, values)
+        _, script = regenerate(model)
+        blocks = script_blocks(script, "KINETICS")
+        assert blocks["KINETICS 1"] == ["Calcite", "-m0 0.003", "-parms 1.00000e+00 6.00000e-01",
+                                        "-tol 1.00000e-08", "-step_divide 10.0"]
+        assert blocks["KINETICS 4"] == ["Calcite", "-m0 0.002", "-parms 2.00000e+00 6.00000e-01",
+                                        "-step_divide 10.0", "-cvode true"]
+        phreeqc_accepts(script)
 
     def test_dict_input_warns(self):
         with pytest.warns(DeprecationWarning, match="KineticPhases: dict input is deprecated"):
@@ -1046,6 +1120,25 @@ class TestSurfacePhasesTable:
         assert script_blocks(open(model.phinp).read(), "SURFACE") == {
             "SURFACE 1": ["-equilibrate 2",
                           "Hfo_w Goethite equilibrium_phase 2.00000e-01 6.00000e+02"]}
+
+    def test_externalio_related_surface_per_cell(self, tmp_path):
+        # a surface related to a phase needs the EQUILIBRIUM_PHASES of the same number before it
+        components = pd.DataFrame({"block": [1], "surface": ["Hfo_w"], "phase": ["Goethite"],
+                                   "phase_type": ["equilibrium_phase"], "per_mole": [0.2],
+                                   "area_per_mole": [600.0]})
+        eq = EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Goethite"], "si": [0.0],
+                                             "m0": [0.01]}), ic=1)
+        sol_components, settings = tut01_solution_tables()
+        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1), eq)
+        model.set_phases(SurfacePhases(components, ic=1, equilibrate=2))
+        model.config.reactive["externalio"] = True
+        model.initialize()
+        reg, script = regenerate(model)
+        assert script_blocks(script, "SURFACE")["SURFACE 3"] == [
+            "-equilibrate 2", "Hfo_w Goethite equilibrium_phase 2.00000e-01 6.00000e+02"]
+        assert script.index("EQUILIBRIUM_PHASES 3") < script.index("SURFACE 3")
+        assert reg.regenerated_keywords == ["EQUILIBRIUM_PHASES", "SURFACE"]
+        phreeqc_accepts(script)
 
     def test_related_phase_checks(self, tmp_path):
         components = pd.DataFrame({"block": [1], "surface": ["Hfo_w"], "phase": ["Goethite"],
@@ -1172,16 +1265,3 @@ class TestOtherBlocksCommon:
         model.set_phases(kinetics)
         assert script_blocks(model.generate_phreeqc_script(), "KINETICS") == {
             "KINETICS 1": ["Calcite", "-m0 1.00000e-03", "-parms 1.00000e+00 6.00000e-01"]}
-
-    def test_externalio_warns_about_exchange_options(self, tmp_path):
-        components = pd.DataFrame({"block": [1, 1], "exchanger": ["X", "X2"],
-                                   "m0": [0.087, np.nan], "phase": [np.nan, "Goethite"],
-                                   "phase_type": [np.nan, "equilibrium_phase"],
-                                   "per_mole": [np.nan, 0.3]})
-        exchanger = ExchangePhases(components, ic=1, pitzer_exchange_gammas=True)
-        sol_components, settings = tut01_solution_tables()
-        model = build_model(tmp_path, Solutions(sol_components, settings, ic=1))
-        model.exchange_phases = exchanger
-        with pytest.warns(UserWarning, match=r"pitzer_exchange_gammas in EXCHANGE 1; exchangers "
-                                             r"related to a phase \(X2\) in EXCHANGE 1"):
-            model._warn_externalio_exchange_and_kinetics()

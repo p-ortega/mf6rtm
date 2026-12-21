@@ -49,8 +49,14 @@ the model:
 mf6rtm then writes one file per phase, species, and layer, named
 ``{phase}.{species}.m0.layer{n}.txt`` (for example
 ``kinetic_phases.Pyrite.m0.layer1.txt``), and rebuilds the PHREEQC input from
-them at the start of every run. The files hold one value per line; pyEMU
-expects nrow x ncol arrays, so reshape them before adding parameters.
+them at the start of every run. Each cell keeps everything else of the block it
+uses in ``ic``, such as ``si``, ``-equilibrate`` and the KINETICS ``-parms``;
+only the initial amounts come from the files. The EQUILIBRIUM_PHASES, KINETICS,
+EXCHANGE and SURFACE blocks are then numbered by cell, so a ``USE``, ``SAVE``
+or ``COPY`` in a postfix file refers to the block of that cell, not to the
+block number in ``ic``. The files hold one value per
+line; pyEMU expects nrow x ncol arrays, so reshape them before adding
+parameters.
 
 `Dizon36 <https://doi.org/10.5281/zenodo.23095990>`_ is a worked example: a
 3D field model history-matched with PEST++ IES, with pilot points on hydraulic
