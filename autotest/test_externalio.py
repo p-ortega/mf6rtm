@@ -11,8 +11,9 @@ import phreeqcrm
 import pytest
 from unittest.mock import MagicMock, patch
 
-from mf6rtm.io.externalio import Regenerator, SelectedOutput, _rewrite_equilibrium_phases_line
-from mf6rtm.io.yaml_reader import read_initial_conditions, read_output_vars
+from mf6rtm.io.externalio import (Regenerator, SelectedOutput, _ends_with_end,
+                                  _rewrite_equilibrium_phases_line)
+from mf6rtm.io.yaml_reader import load_yaml_to_phreeqcrm, read_initial_conditions, read_output_vars
 
 
 # Shared fixtures
@@ -544,6 +545,11 @@ END
         with pytest.raises(ValueError, match="Cannot read a block number from 'EXCHANGE 1-5'"):
             Regenerator._block_number("EXCHANGE 1-5\n")
 
+    def test_ends_with_end(self):
+        assert _ends_with_end(["KNOBS\n", "END\n", "\n"])
+        assert not _ends_with_end(["\n", "  \n"])
+        assert not _ends_with_end([])
+
     def test_phase_line_without_si(self):
         assert _rewrite_equilibrium_phases_line("    Calcite\n", {"Calcite": 0.5}) == \
             "    Calcite 0.0 0.5\n"
@@ -627,6 +633,23 @@ class TestSoutHeaders:
 
 
 class TestRegeneratorFileIO:
+    def test_validate_missing_phinp_raises(self, tmp_wd):
+        reg = _make_regenerator(tmp_wd, "")
+        os.remove(os.path.join(tmp_wd, "phinp.dat"))
+        with pytest.raises(FileNotFoundError, match="Required file 'phinp.dat' not found"):
+            reg.validate_external_files()
+
+    def test_read_external_files_missing_layer_raises(self, tmp_wd, capsys):
+        # two layers but only the file of layer 1: warned about, then the arrays
+        # cannot fill the grid
+        config = {"equilibrium_phases": {"names": ["Calcite"]}}
+        np.savetxt(os.path.join(tmp_wd, "equilibrium_phases.Calcite.m0.layer1.txt"),
+                   np.array([0.0, 0.1, 0.2]))
+        reg = _make_regenerator(tmp_wd, "", config=config, nlay=2, grid_shape=(2, 1, 3))
+        with pytest.raises(RuntimeError, match="Could not merge/reshape arrays for Calcite"):
+            reg.read_external_files()
+        assert "equilibrium_phases.Calcite.m0.layer2.txt does not exist" in capsys.readouterr().out
+
     def test_validate_missing_names_raises(self, tmp_wd):
         reg = _make_regenerator(tmp_wd, "", config={"equilibrium_phases": {}}, nlay=1)
         with pytest.raises(ValueError):
@@ -728,3 +751,17 @@ def test_read_initial_conditions(tmp_wd):
         f.write("- key: RunCells\n")
     with pytest.raises(ValueError, match="has no InitialPhreeqc2Module entry"):
         read_initial_conditions(path)
+
+
+def test_load_yaml_reports_bad_and_unknown_keys(tmp_wd, capsys):
+    path = os.path.join(tmp_wd, "rm.yaml")
+    with open(path, "w") as f:
+        f.write("- key: SetPorosity\n"  # no 'por'
+                "- key: RunCells\n"  # not read back
+                "- key: NotAPhreeqcRMMethod\n"
+                "- key: InitialPhreeqc2Module\n  ic: [1, -1, -1, -1, -1, -1, -1]\n")
+    _, ic = load_yaml_to_phreeqcrm(path)
+    out = capsys.readouterr().out
+    assert "Error processing SetPorosity" in out
+    assert "Unknown key: NotAPhreeqcRMMethod" in out
+    assert ic.tolist() == [1, -1, -1, -1, -1, -1, -1]
