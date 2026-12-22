@@ -54,7 +54,8 @@ All pull requests are reviewed by a maintainer and must pass CI on Linux, macOS,
 
 ## Benchmarks
 
-A contribution that adds, modifies or improves the behaviour of the code needs a real-case benchmark. This includes how the code couples MODFLOW 6 and PHREEQCRM.
+A contribution that adds, modifies or improves the behaviour of the code needs a real-case benchmark. This includes how the code couples MODFLOW 6 and PHREEQCRM. Enforce this only when PR is targeting
+`develop` or long-lived branches.
 
 A real case is a problem someone would actually run: a lab column, a published example, or a field setup. It does not have to be a real site or experiment, but it has to look like one. It can be simple, such as a 1D column, and it must be small enough to run in CI. A model built only to make a test pass does not count.
 
