@@ -11,8 +11,8 @@ import phreeqcrm
 import pytest
 from unittest.mock import MagicMock, patch
 
-from mf6rtm.io.externalio import SelectedOutput, Regenerator
-from mf6rtm.io.yaml_reader import read_output_vars
+from mf6rtm.io.externalio import Regenerator, SelectedOutput, _rewrite_equilibrium_phases_line
+from mf6rtm.io.yaml_reader import read_initial_conditions, read_output_vars
 
 
 # Shared fixtures
@@ -525,6 +525,29 @@ END
                 "SURFACE 1\n    -equilibrate 1\n    Hfo_w 1e-3 600 1\n"
                 "SURFACE 2\n    -equilibrate 1\n    Hfo_w 1e-3 600 1\nEND\n") in script
 
+    def test_preserved_blocks_kept_and_script_written(self, tmp_wd):
+        phinp = self.PHINP + "GAS_PHASE 1\n    -fixed_pressure\n    CO2(g) 0.0\nEND\n"
+        reg = self.make(tmp_wd, [1, 1])
+        with open(os.path.join(tmp_wd, "phinp.dat"), "w") as f:
+            f.write(phinp)
+        path = reg.write_new_script()
+        with open(path) as f:
+            script = f.read()
+        assert path == os.path.join(tmp_wd, "_phinp.dat")
+        # GAS_PHASE is kept as it is, before the per-cell blocks
+        assert "GAS_PHASE 1\n    -fixed_pressure\n    CO2(g) 0.0\nEND\n" in script
+        assert script.index("GAS_PHASE 1") < script.index("EQUILIBRIUM_PHASES 1")
+
+    def test_block_number(self):
+        assert Regenerator._block_number("EXCHANGE 3 clay\n") == 3
+        assert Regenerator._block_number("EXCHANGE\n") == 1  # PHREEQC default
+        with pytest.raises(ValueError, match="Cannot read a block number from 'EXCHANGE 1-5'"):
+            Regenerator._block_number("EXCHANGE 1-5\n")
+
+    def test_phase_line_without_si(self):
+        assert _rewrite_equilibrium_phases_line("    Calcite\n", {"Calcite": 0.5}) == \
+            "    Calcite 0.0 0.5\n"
+
     def test_missing_source_block_raises(self, tmp_wd):
         reg = self.make(tmp_wd, [1, 5])
         with pytest.raises(ValueError, match="Cell 2 uses EQUILIBRIUM_PHASES 5, which is not "
@@ -692,3 +715,16 @@ class TestEmptyCells:
     def test_default_keeps_all_cells(self, mock_mf6rtm):
         df = self._sout(mock_mf6rtm, None)
         np.testing.assert_allclose(df["pH"], [7.0, 7.1, 7.2])
+
+
+def test_read_initial_conditions(tmp_wd):
+    path = os.path.join(tmp_wd, "rm.yaml")
+    with open(path, "w") as f:
+        f.write("- key: InitialPhreeqc2Module\n  ic: [1, 2, -1, -1, 3, 3, -1, -1, -1, -1, -1, -1, 1, 1]\n")
+    ic = read_initial_conditions(path)
+    assert ic.shape == (2, 7)
+    assert ic[:, 0].tolist() == [1, 2] and ic[:, 2].tolist() == [3, 3] and ic[:, 6].tolist() == [1, 1]
+    with open(path, "w") as f:
+        f.write("- key: RunCells\n")
+    with pytest.raises(ValueError, match="has no InitialPhreeqc2Module entry"):
+        read_initial_conditions(path)
