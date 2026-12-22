@@ -1624,6 +1624,218 @@ def run_test(prefix, model, request=None, test_cli = False, libname = None, *arg
     # return
 
 
+
+# ---------------------------------------------------------------- dual-domain (IST) with immobile chemistry
+# 1D column, test01 chemistry. MF6 IST holds the mobile-immobile exchange; mf6rtm reacts the immobile water
+# with a second PhreeqcRM. Reference: the same MF6 model with first-order decay built into IST (and MST).
+DDMT_NCOL, DDMT_LX, DDMT_Q, DDMT_DISP = 40, 0.4, 0.2, 0.004   # m, m, m3/d (1 m2 cross-section), m
+DDMT_PERLEN, DDMT_NSTP = 1.6, 160
+DDMT_TM, DDMT_TI, DDMT_ZETA = 0.32, 0.08, 2.0                 # mobile/immobile water content, exchange (1/d)
+DDMT_K_IM, DDMT_K_M = 3.0, 1.0                                # first-order Cl decay (1/d), immobile and mobile
+
+
+def _ddmt_postfix(ws, rate):
+    """test01 postfix plus first-order Cl removal as MgCl2 (charge neutral); rate in 1/d"""
+    post = Path(ws) / "decay_postfix.phqr"
+    post.write_text(f"""RATES
+Cl
+-start
+10 k = {rate} / 86400
+20 moles = -k * TOT("Cl") / 2 * TIME
+30 SAVE moles
+-end
+""" + Path(dataws, "test01_postfix.phqr").read_text())
+    return post
+
+
+def _ddmt_model(ws, rate=None, ic=1):
+    """Mup3d 1D column (test01 solutions, initial solution ic); with rate, first-order Cl decay as KINETICS"""
+    sol = utils.solution_df_to_dict(pd.read_csv(os.path.join(dataws, "test01_solutions.csv"), comment="#", index_col=0))
+    solution = mup3d.Solutions(sol)
+    solution.set_ic(ic)
+    model = mup3d.Mup3d("ddmt", solution, 1, 1, DDMT_NCOL)
+    model.set_wd(str(ws))
+    model.set_database(os.path.join(databasews, "pht3d_datab.dat"))
+    if rate is None:
+        model.set_postfix(os.path.join(dataws, "test01_postfix.phqr"))
+    else:
+        Path(ws).mkdir(parents=True, exist_ok=True)
+        model.set_postfix(str(_ddmt_postfix(ws, rate)))
+        kin = mup3d.KineticPhases({0: {"Cl": {"formula": "Mg 1.0 Cl 2.0", "m": 1.0, "tol": 1e-10}}})
+        kin.set_ic(1)
+        model.set_phases(kin)
+    model.initialize()
+    wellchem = mup3d.ChemStress("wel")
+    wellchem.set_spd([2])
+    model.set_chem_stress(wellchem)
+    wel_spd = [[(0, 0, 0), DDMT_Q]]
+    for i in range(len(wel_spd)):
+        wel_spd[i].extend(model.wel.data[i])
+    build_mf6_1d_injection_model(model, 1, [(DDMT_PERLEN, DDMT_NSTP, 1.0)], "meters", "days", 1, 1, DDMT_NCOL,
+                                 DDMT_LX / DDMT_NCOL, 1.0, 0.0, -1.0, wel_spd, [[(0, 0, DDMT_NCOL - 1), 1.0]],
+                                 DDMT_TM + DDMT_TI, 1.0, 1.0, DDMT_DISP, 1, 1e-8, np.ones((1, 1, DDMT_NCOL)),
+                                 1e-8, 1.0, 100, 300)
+    return model
+
+
+def _add_ist(ws, decay=None):
+    """Add an IST package to every GWT model (MST porosity is the total porosity); decay: {model: (k_m, k_im)}"""
+    sim = flopy.mf6.MFSimulation.load(sim_ws=str(ws), verbosity_level=0)
+    for name in sim.model_names:
+        gwt = sim.get_model(name)
+        if gwt.model_type != "gwt6":
+            continue
+        k_m, k_im = {k.lower(): v for k, v in (decay or {}).items()}.get(name.lower(), (None, None))
+        for ist in [p for p in gwt.packagelist if p.package_type == "ist"]:
+            gwt.remove_package(ist)
+        mst_file = gwt.mst.filename
+        gwt.remove_package("mst")
+        flopy.mf6.ModflowGwtmst(gwt, porosity=DDMT_TM + DDMT_TI, filename=mst_file,
+                                **(dict(first_order_decay=True, decay=k_m) if k_m is not None else {}))
+        # decay_sorbed: required by MF6 >= 6.8 whenever decay is on (no sorption here, so no effect)
+        flopy.mf6.ModflowGwtist(gwt, porosity=DDMT_TM + DDMT_TI, volfrac=DDMT_TI / (DDMT_TM + DDMT_TI),
+                                zetaim=DDMT_ZETA, cim=gwt.ic.strt.array, filename=f"{name}.ist",
+                                cim_filerecord=f"{name}.cim",
+                                **(dict(first_order_decay=True, decay=k_im, decay_sorbed=k_im)
+                                   if k_im is not None else {}))
+    sim.write_simulation(silent=True)
+
+
+def _ddmt_reference(src_ws, ws, decay):
+    """MF6 alone on a copy of src_ws, with the decay built into IST/MST"""
+    import modflowapi
+    if Path(ws).exists():
+        shutil.rmtree(ws)
+    shutil.copytree(src_ws, ws)
+    _add_ist(ws, decay=decay)
+    mf6 = modflowapi.ModflowApi(str(lib_name), working_directory=str(ws))
+    mf6.initialize()
+    while mf6.get_current_time() < mf6.get_end_time():
+        mf6.update()
+    mf6.finalize()
+
+
+def _ddmt_run(tmp_path, tag, k_m=None, k_im=None, ic_im=1):
+    """mf6rtm with IST: mobile chemistry with decay k_m (or none), immobile chemistry with decay k_im"""
+    imm = _ddmt_model(tmp_path / f"{tag}_immobile_chem", rate=k_im, ic=ic_im)
+    ws = tmp_path / f"{tag}_mf6rtm"
+    model = _ddmt_model(ws, rate=k_m)
+    _add_ist(ws)
+    model.set_ddmt(imm.phreeqcyaml_file)
+    model.config.output["output_format"] = "csv"
+    model.save_config()
+    shutil.copy2(lib_name, ws / f"libmf6{lib_ext}")
+    assert model.run(reactive=True)
+    return ws
+
+
+def _outlet(ws, name="Cl"):
+    ucn = flopy.utils.HeadFile(Path(ws) / f"{name}.ucn", text="CONCENTRATION")
+    times = np.array(ucn.get_times())
+    return times, np.array([ucn.get_data(totim=t)[0, 0, -1] for t in times])
+
+
+def _cim(ws, name="cl"):
+    """times and immobile concentrations (ntimes, ncells) from the IST output"""
+    cim = flopy.utils.HeadFile(Path(ws) / f"{name}.cim", text="CIM", precision="double")
+    times = np.array(cim.get_times())
+    return times, np.array([cim.get_data(totim=t).ravel() for t in times])
+
+
+def _immobile_reacted(ws, k_im, start_mass=0.0):
+    """Cl removed in the immobile water, from the MF6 budget and from the rate law on CIM (mol)"""
+    lst = flopy.utils.Mf6ListBudget(Path(ws) / "Cl.lst", budgetkey="MASS BUDGET FOR ENTIRE MODEL")
+    _, cum = lst.get_dataframes(diff=False)
+    transfer = cum["IMMOBILE_DOMAIN_OUT"].iloc[-1] - cum["IMMOBILE_DOMAIN"].iloc[-1]
+    times, cim = _cim(ws)
+    vol_im = DDMT_TI * DDMT_LX / DDMT_NCOL                     # immobile water per cell (m3)
+    dt = np.diff(np.r_[0.0, times])
+    from_budget = transfer - (vol_im * cim[-1].sum() - start_mass)
+    from_rate = vol_im * np.sum(cim.sum(axis=1) * (np.exp(k_im * dt) - 1.0))  # CIM is written after the reaction
+    return from_budget, from_rate
+
+
+def _max_dev(a, b):
+    (ta, ca), (tb, cb) = a, b
+    np.testing.assert_allclose(ta, tb)
+    return np.max(np.abs(ca - cb)) / np.max(np.abs(cb))
+
+
+@pytest.mark.slow
+def test_ddmt_immobile_decay_vs_mf6_ist(tmp_path):
+    """Cl decays only in the immobile water: mf6rtm (second PhreeqcRM) vs MF6 IST with immobile decay"""
+    ws = _ddmt_run(tmp_path, "imm", k_im=DDMT_K_IM)
+    _ddmt_reference(ws, tmp_path / "imm_ref", {"Cl": (0.0, DDMT_K_IM)})
+    _ddmt_reference(ws, tmp_path / "imm_nodecay", {})
+    ref, nodecay = _outlet(tmp_path / "imm_ref"), _outlet(tmp_path / "imm_nodecay")
+    assert _max_dev(nodecay, ref) > 0.05          # the immobile reaction matters ...
+    assert _max_dev(_outlet(ws), ref) < 0.03      # ... and mf6rtm reproduces it
+    from_budget, from_rate = _immobile_reacted(ws, DDMT_K_IM)
+    assert from_budget == pytest.approx(from_rate, rel=0.01)  # the CIMNEW write-back conserves mass
+    sout = pd.read_csv(ws / "sout_immobile.csv")
+    assert len(sout) == len(pd.read_csv(ws / "sout.csv"))     # joins on time_d and cell
+
+
+@pytest.mark.slow
+def test_ddmt_both_domains_react_vs_mf6_ist(tmp_path):
+    """Cl decays in both waters at different rates: two PhreeqcRM instances vs MF6 MST and IST decay"""
+    ws = _ddmt_run(tmp_path, "both", k_m=DDMT_K_M, k_im=DDMT_K_IM)
+    _ddmt_reference(ws, tmp_path / "both_ref", {"Cl": (DDMT_K_M, DDMT_K_IM)})
+    _ddmt_reference(ws, tmp_path / "both_mobile_only", {"Cl": (DDMT_K_M, 0.0)})
+    ref = _outlet(tmp_path / "both_ref")
+    assert _max_dev(_outlet(tmp_path / "both_mobile_only"), ref) > 0.05
+    assert _max_dev(_outlet(ws), ref) < 0.03
+
+
+@pytest.mark.slow
+def test_ddmt_starting_water_from_immobile_yaml(tmp_path):
+    """The immobile YAML sets the starting immobile water: IST CIM (Cl 0) is replaced by solution 2 (Cl 2 mM)"""
+    ws = _ddmt_run(tmp_path, "start", ic_im=2)
+    _, cim = _cim(ws)
+    cl_yaml = 2e-3 * 1000.0                                    # mol/L -> mol/m3
+    assert cim[0].min() > 0.5 * cl_yaml    # ~20 % exchanged in the first step; IST CIM alone would give 0
+
+
+
+@pytest.mark.slow
+def test_ddmt_from_mf6(tmp_path):
+    """Transport-first workflow: IST on the tracer GWT is copied per component by from_mf6, then set_ddmt"""
+    imm = _ddmt_model(tmp_path / "fm_immobile_chem", rate=DDMT_K_IM)
+    sim = build_mf6_1d_transport_first_model(
+        str(tmp_path / "fm_src"), "ddmt", 1, [(DDMT_PERLEN, DDMT_NSTP, 1.0)], "meters", "days", 1, 1, DDMT_NCOL,
+        DDMT_LX / DDMT_NCOL, 1.0, 0.0, -1.0, [[(0, 0, 0), DDMT_Q, 1.0]], [[(0, 0, DDMT_NCOL - 1), 1.0]],
+        DDMT_TM + DDMT_TI, 1.0, 1.0, DDMT_DISP, 1, np.ones((1, 1, DDMT_NCOL)), 1e-8, 1e-8, 1.0, 100, 300)
+    flopy.mf6.ModflowGwtist(sim.get_model("tracer"), porosity=DDMT_TM + DDMT_TI,
+                            volfrac=DDMT_TI / (DDMT_TM + DDMT_TI), zetaim=DDMT_ZETA, cim=0.0,
+                            cim_filerecord="tracer.cim")
+    sol = utils.solution_df_to_dict(pd.read_csv(os.path.join(dataws, "test01_solutions.csv"), comment="#", index_col=0))
+    solution = mup3d.Solutions(sol)
+    solution.set_ic(1)
+    model = mup3d.Mup3d.from_mf6(sim, solution, name="ddmt", gwt_name="tracer")
+    ws = tmp_path / "fm_mf6rtm"
+    model.set_wd(str(ws))
+    model.set_database(os.path.join(databasews, "pht3d_datab.dat"))
+    model.set_postfix(os.path.join(dataws, "test01_postfix.phqr"))
+    model.initialize()
+    wellchem = mup3d.ChemStress("wel", type="aux")
+    wellchem.set_spd([2])
+    model.set_chem_stress(wellchem)
+    model.write_simulation()
+    model.set_ddmt(imm.phreeqcyaml_file)
+    model.config.output["output_format"] = "csv"
+    model.save_config()
+
+    written = flopy.mf6.MFSimulation.load(sim_ws=str(ws), verbosity_level=0)
+    for component in model.components:
+        ist = written.get_model(component).get_package("ist")
+        assert ist.zetaim.get_data() == pytest.approx(DDMT_ZETA)
+        np.testing.assert_allclose(ist.cim.array.ravel(), np.ravel(model.sconc[component]))
+
+    shutil.copy2(lib_name, ws / f"libmf6{lib_ext}")
+    assert model.run(reactive=True)
+    _ddmt_reference(ws, tmp_path / "fm_ref", {"Cl": (0.0, DDMT_K_IM)})
+    assert _max_dev(_outlet(ws), _outlet(tmp_path / "fm_ref")) < 0.03
+
 if __name__ == '__main__':
     test01()
 #     test01_yaml()
