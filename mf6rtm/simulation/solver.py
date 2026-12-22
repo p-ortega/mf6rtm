@@ -14,7 +14,7 @@ from mf6rtm import utils
 from mf6rtm.config import MF6RTMConfig
 from mf6rtm.io.externalio import SelectedOutput
 from mf6rtm.simulation.discretization import total_cells_in_grid
-from mf6rtm.simulation.layout import check_no_removed_cells, read_layout
+from mf6rtm.simulation.layout import check_grid_size, read_layout
 from mf6rtm.simulation.mf6api import Mf6API
 from mf6rtm.simulation.phreeqcbmi import PhreeqcBMI
 
@@ -345,9 +345,9 @@ class Mf6RTM(object):
 
         # set discretization
         self.nxyz = total_cells_in_grid(self.mf6api)
-        # X holds the grid cells first, then one entry per lake, reach or well
+        # X holds the solved grid cells first, then one entry per lake, reach or well
         self.layout = read_layout(self.mf6api, list(self.component_model_dict.values()))
-        check_no_removed_cells(self.layout, self.nxyz)
+        check_grid_size(self.layout, self.nxyz)
         # set time conversion factor
         self.set_time_conversion()
 
@@ -436,7 +436,8 @@ class Mf6RTM(object):
         Returns
         -------
         numpy.ndarray
-            Saturation values for the grid; identical across all components.
+            Saturation values for the full grid; identical across all
+            components. Cells removed by IDOMAIN get 0, so PhreeqcRM skips them.
         """
         sat = {
             component: self.mf6api.get_value(
@@ -451,6 +452,7 @@ class Mf6RTM(object):
         sat = sat[
             self.phreeqcbmi.components[0]
         ]  # saturation is the same for all components
+        sat = self.layout.spread(sat, np.zeros(self.layout.nxyz))
         self.phreeqcbmi.sat_now = sat  # set phreeqcmbi saturation
         return sat
 
@@ -614,7 +616,7 @@ class Mf6RTM(object):
                 concs += self.charge_offset
             # send X at full length: feature entries go back as MODFLOW 6 computed them
             x = self.mf6api.get_value(f"{gwt_model_name}/X")
-            x[self.layout.cells] = concs
+            x[self.layout.cells] = self.layout.pick(concs)
             self.mf6api.set_value(f"{gwt_model_name}/X", x)
 
         return mf6_conc_m3_array
@@ -653,7 +655,14 @@ class Mf6RTM(object):
         reshape to 1D (ncomps*nxyz), and transfer to phreeqc bmi.
         Returns: 1D c_dbl_vect of length (ncomps*nxyz), 2D conc array from mf6
         """
-        mf6_conc_m3_array = np.empty((self.phreeqcbmi.ncomps, self.nxyz), dtype=np.float64)
+        if self.layout.has_removed_cells:
+            # removed cells keep what PhreeqcRM holds; PhreeqcRM never runs them
+            mf6_conc_m3_array = np.reshape(
+                utils.concentration_l_to_m3(np.asarray(self.phreeqcbmi.GetConcentrations(), dtype=np.float64)),
+                (self.phreeqcbmi.ncomps, self.nxyz),
+            )
+        else:
+            mf6_conc_m3_array = np.empty((self.phreeqcbmi.ncomps, self.nxyz), dtype=np.float64)
         for i, component in enumerate(self.phreeqcbmi.components):
             gwt_model_name = self.component_model_dict[component].upper()
             concs = self.mf6api.get_value(f"{gwt_model_name}/X")[self.layout.cells]
@@ -669,7 +678,7 @@ class Mf6RTM(object):
                         f"clipping to {self.min_concentration:.2e} mol/L"
                     )
                 np.clip(concs, floor_m3, None, out=concs)
-            mf6_conc_m3_array[i] = concs
+            mf6_conc_m3_array[i, self.layout.nodeuser] = concs
 
         c_dbl_vect = utils.concentration_m3_to_l(mf6_conc_m3_array.ravel())
         self.phreeqcbmi.SetConcentrations(c_dbl_vect)
