@@ -479,7 +479,7 @@ def read_equilibrium_phase_tables(components, settings=None):
     if not block_numbers:
         raise ValueError("EquilibriumPhases tables define no blocks")
     warn_settings_only(block_settings, blocks, "EquilibriumPhases block", "EQUILIBRIUM_PHASES",
-                       "every phase at m0 = 0 (fill_missing_minerals)")
+                       "no phases")
     data = {pos: blocks.get(number, {}) for pos, number in enumerate(block_numbers)}
     return block_numbers, data, extras, block_settings
 
@@ -926,8 +926,7 @@ def read_kinetic_tables(components, settings=None):
         ``{position: {rate: {"m0": .., "parms": [..], "formula": .., "tol": ..}}}``
         with positions ``0..n-1`` in the order of ``block_numbers``, the
         dict-input layout. ``parms``, ``formula`` and ``tol`` are present
-        only when given. Every rate is in every block (see
-        ``pad_kinetic_rates``).
+        only when given.
     block_settings : dict
         ``{number: {setting: value}}``.
     """
@@ -958,10 +957,10 @@ def read_kinetic_tables(components, settings=None):
     for number, values in block_settings.items():
         check_kinetic_settings(values, f"KINETICS {number}")
     block_numbers = finish_blocks(blocks, block_settings, "KineticPhases", "KINETICS",
-                                  "every rate at m0 = 0")
+                                  "no rates")
     data = {pos: {rate: dict(given) for rate, given in blocks.get(number, {}).items()}
             for pos, number in enumerate(block_numbers)}
-    return block_numbers, pad_kinetic_rates(data), block_settings
+    return block_numbers, data, block_settings
 
 
 def pad_kinetic_rates(data):

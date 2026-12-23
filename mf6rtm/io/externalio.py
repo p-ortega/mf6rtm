@@ -18,10 +18,18 @@ ic_position = {
     'equilibrium_phases': 1,
     'exchange_phases': 2,
     'surface_phases': 3,
+    'surfaces_phases': 3,
     'gas_phases': 4,
     'solid_solution_phases': 5,
      'kinetic_phases':6,
 }
+
+# Match explicit simulation-time selected-output headings without colliding with
+# user-defined fields such as "residence_time" or "lifetime".
+_TIME_HEADER_RE = re.compile(
+    r"^(?:sim_)?time(?:_(?:s|sec|min|m|h|hr|hrs|d|day|days|y|yr|yrs))?$",
+    re.IGNORECASE,
+)
 
 # PHREEQC top-level keyword classification used when regenerating _phinp.dat.
 # Matched against the EXACT first token of a column-0 keyword line (not startswith),
@@ -140,8 +148,8 @@ class Regenerator:
                 for nme in names:
                     for lay in range(self.nlay):
                         file_path = os.path.join(self.wd, f"{key}.{nme}.m0.layer{lay+1}.txt")
-                    if not os.path.exists(file_path):
-                        raise FileNotFoundError(f"Required file '{file_path}' for key '{key}' not found in working directory '{self.wd}'.")
+                        if not os.path.exists(file_path):
+                            raise FileNotFoundError(f"Required file '{file_path}' for key '{key}' not found in working directory '{self.wd}'.")
 
     def read_phinp(self):
         """Read the PHREEQC input script from disk.
@@ -225,7 +233,7 @@ class Regenerator:
         ic1 = ic1.reshape(7, self.nxyz).T
         ic1_phases = np.reshape(np.arange(1, self.nxyz + 1), self.nxyz)
 
-        phases = [i for i in self.config.keys() if 'phases' in i]
+        phases = [i for i in self.config.keys() if i.endswith('_phases')]
 
         for phase in phases:
             i = ic_position[phase]
@@ -252,7 +260,7 @@ class Regenerator:
         fdir = os.path.join(self.wd, filename)
         status = yamlphreeqcrm.WriteYAMLDoc(fdir)
 
-        self.yamlfile = filename
+        self.yamlfile = fdir
         return ic1_flatten
 
     def generate_new_script(self):
@@ -396,6 +404,15 @@ class Regenerator:
                 formula = kinetic_phases.get('formula', {}).get(nme, None)
                 if formula:
                     block += f"        -formula {formula}\n"
+                # Add steps if they exist
+                steps = kinetic_phases.get('steps', {}).get(nme, None)
+                if steps is not None:
+                    if isinstance(steps, (list, tuple)):
+                        if steps:
+                            steps_str = " ".join(f"{s:.5e}" for s in steps)
+                            block += f"        -steps {steps_str}\n"
+                    else:
+                        block += f"        -steps {steps:.5e}\n"
             block += "END\n"
             blocks.append(block)
         self.kinetic_phases_blocks = blocks
@@ -414,13 +431,18 @@ class Regenerator:
         blocks = []
 
         n_phases = self.nxyz
+        equilibrate = exchange.get('equilibrate', 1)
         for i_phase in range(1, n_phases+1):
             block = f"EXCHANGE {i_phase}\n"
             for nme in exchange['names']:
                 m0 = exchange.get('m0', {}).get(nme, None).flatten()
                 block += f"    {nme} {m0[i_phase-1]:.5e}\n"
-            # Hard code equilibrate 1 as requested
-            block += "    -equilibrate 1\n"
+            if isinstance(equilibrate, (list, tuple, np.ndarray)):
+                eq_sol = equilibrate[i_phase - 1]
+            else:
+                eq_sol = equilibrate
+            if eq_sol is not None and not (isinstance(eq_sol, str) and eq_sol.strip().lower() == "none"):
+                block += f"    -equilibrate {eq_sol}\n"
             block += "END\n"
             blocks.append(block)
         self.exchange_blocks = blocks
@@ -597,7 +619,13 @@ class SelectedOutput:
 
         # Optional PHREEQC selected outputs
         if add_var_names:
-            col_idx = [self.phreeqcbmi.soutdf.columns.get_loc(c) for c in add_var_names]
+            headers = list(self.phreeqcbmi.sout_headers)
+            missing = [c for c in add_var_names if c not in headers]
+            if missing:
+                raise KeyError(
+                    f"Selected-output variable(s) not found in sout_headers: {missing}"
+                )
+            col_idx = [headers.index(c) for c in add_var_names]
             sout = self.phreeqcbmi.GetSelectedOutput().reshape(-1, self.mf6rtm.nxyz)
             arrays.append(sout[col_idx, :].T)
             cols.extend(add_var_names)
@@ -664,7 +692,7 @@ class SelectedOutput:
             sout[:, self._empty_cells()] = 1e30
         t = self.mf6rtm.ctime
         headers = list(self.phreeqcbmi.sout_headers)
-        time_row = next((i for i, h in enumerate(headers) if "time" in h.lower()), None)
+        time_row = next((i for i, h in enumerate(headers) if _TIME_HEADER_RE.match(h)), None)
         if time_row is not None:
             sout[time_row] = np.ones_like(sout[time_row]) * t
         df = pd.DataFrame(columns=headers)
@@ -716,7 +744,7 @@ class SelectedOutput:
         else:
             spatial = ["cell", "layer", "cell2d"]
         phreeqc_headers = [h for h in self.phreeqcbmi.sout_headers if h != "cell"]
-        if not any("time" in h.lower() for h in phreeqc_headers):
+        if not any(_TIME_HEADER_RE.match(h) for h in phreeqc_headers):
             headers = ["time_d"] + spatial + phreeqc_headers
         else:
             headers = phreeqc_headers[:1] + spatial + phreeqc_headers[1:]

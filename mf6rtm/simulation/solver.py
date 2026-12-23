@@ -375,7 +375,7 @@ class Mf6RTM(object):
         """
         Configure emulator training output.
 
-        Reads ``emulator_training_data`` from the configuration. If enabled,
+        Reads ``emulator['training_data']`` from the configuration. If enabled,
         sets up emulator output variables; otherwise disables training data.
 
         Attributes
@@ -387,7 +387,8 @@ class Mf6RTM(object):
         -------
         None
         """
-        self.ml_output = bool(getattr(self.config, "emulator_training_data", False))
+        emulator_cfg = getattr(self.config, "emulator", None) or {}
+        self.ml_output = bool(emulator_cfg.get("training_data", False))
 
         if self.ml_output:
             self.set_emulator_output_add_variables()
@@ -412,12 +413,9 @@ class Mf6RTM(object):
         -------
         None
         """
-        self.selected_output.target_var = getattr(
-            self.config, "emulator_target_variables", []
-        )
-        self.selected_output.feat_var = getattr(
-            self.config, "emulator_feature_variables", []
-        )
+        emulator_cfg = getattr(self.config, "emulator", None) or {}
+        self.selected_output.target_var = emulator_cfg.get("target_variables") or []
+        self.selected_output.feat_var = emulator_cfg.get("feature_variables") or []
 
     def print_warning_user_active(self):
         """Print a warning if reaction timing is set to 'user'."""
@@ -503,19 +501,67 @@ class Mf6RTM(object):
             name for name in self.mf6api.sim.model_names
             if (self.mf6api.sim.get_model(name).model_type == 'gwt6')
         ]
-        gwt_name_prefix = longest_common_substring(gwt_model_names)
 
-        component_model_dict = dict(zip(components, [None]*len(components)))
+        def _aliases(component: str) -> tuple[str, ...]:
+            comp_low = component.lower()
+            if comp_low == "charge":
+                return (comp_low, "ch")
+            return (comp_low,)
+
+        # Collect candidate prefixes from exact suffix matches so shared letters
+        # in element symbols (e.g. 'c' in gwt_ca/gwt_cl) are never stripped.
+        candidate_prefixes = {""}
         for component in components:
-            for model_name in gwt_model_names:
-                if model_name.replace(gwt_name_prefix, "").lower() == component.lower():
-                    component_model_dict[component] = model_name
-            if (component.lower() == 'charge') and (component_model_dict[component] == None):
+            for alias in _aliases(component):
                 for model_name in gwt_model_names:
-                    if model_name.replace(gwt_name_prefix, "").lower() == 'ch':
+                    mlow = model_name.lower()
+                    if mlow.endswith(alias):
+                        candidate_prefixes.add(mlow[: len(mlow) - len(alias)])
+
+        best_mapping = None
+        for prefix in sorted(candidate_prefixes, key=lambda p: (len(p), p)):
+            mapping = {}
+            used_models = set()
+            matched_all = True
+            for component in components:
+                found = None
+                for alias in _aliases(component):
+                    for model_name in gwt_model_names:
+                        if model_name in used_models:
+                            continue
+                        mlow = model_name.lower()
+                        if mlow.startswith(prefix) and mlow.removeprefix(prefix) == alias:
+                            found = model_name
+                            break
+                    if found is not None:
+                        break
+                if found is None:
+                    matched_all = False
+                    break
+                mapping[component] = found
+                used_models.add(found)
+            if matched_all:
+                best_mapping = mapping
+                break
+
+        if best_mapping is not None:
+            component_model_dict = best_mapping
+        else:
+            # Fall back to exact/common-prefix matching so the error names the missing component
+            gwt_name_prefix = os.path.commonprefix([m.lower() for m in gwt_model_names])
+            component_model_dict = dict(zip(components, [None]*len(components)))
+            for component in components:
+                for model_name in gwt_model_names:
+                    mlow = model_name.lower()
+                    if mlow.removeprefix(gwt_name_prefix) == component.lower():
                         component_model_dict[component] = model_name
-            assert component_model_dict[component] != None, \
-                f"Component {component} is not matched with a transport model"
+                if (component.lower() == 'charge') and (component_model_dict[component] is None):
+                    for model_name in gwt_model_names:
+                        mlow = model_name.lower()
+                        if mlow.removeprefix(gwt_name_prefix) == 'ch':
+                            component_model_dict[component] = model_name
+                assert component_model_dict[component] is not None, \
+                    f"Component {component} is not matched with a transport model"
 
         conservative_transport_models = list(
             set(gwt_model_names) - set(component_model_dict.values())
@@ -630,7 +676,7 @@ class Mf6RTM(object):
             gwt_model_name = self.component_model_dict[component].upper()
             concs = mf6_conc_m3_array[i]
             if component.lower() == "charge":
-                concs += self.charge_offset
+                concs = concs + self.charge_offset
             self.mf6api.set_value(f"{gwt_model_name}/X", concs)
 
         return mf6_conc_m3_array
@@ -674,7 +720,7 @@ class Mf6RTM(object):
             gwt_model_name = self.component_model_dict[component].upper()
             concs = self.mf6api.get_value(f"{gwt_model_name}/X")
             if component.lower() == "charge":
-                concs -= self.charge_offset
+                concs = concs - self.charge_offset
             elif self.min_concentration is not None:
                 floor_m3 = utils.concentration_l_to_m3(self.min_concentration)
                 below = concs < floor_m3

@@ -283,11 +283,11 @@ class EquilibriumPhases(Block):
 
         Notes
         -----
-        A phase left out of a block is not absent from it. As with dict
-        input, every phase listed in any block is added to the other blocks
-        with ``si`` 0 and ``m0`` 0 and without the optional columns, so it
-        can precipitate there if the solution becomes supersaturated. The
-        padding is kept for the ``externalio`` layer files (see #38).
+        Only the phases listed in each block are written to that
+        ``EQUILIBRIUM_PHASES`` block; phases defined only in other blocks are
+        not injected. External layer files written via
+        ``map_species_property_to_grid()`` default absent phases to ``0.0``
+        without mutating ``data``.
         """
         if isinstance(components, dict):
             if settings is not None:
@@ -304,7 +304,6 @@ class EquilibriumPhases(Block):
             self.block_numbers = block_numbers
             self.extras = extras
             self.settings = block_settings
-        self.data = utils.fill_missing_minerals(self.data)
 
 class ExchangePhases(Block):
     """The ExchangePhases Block (PHREEQC ``EXCHANGE``).
@@ -453,11 +452,10 @@ class KineticPhases(Block):
 
         Notes
         -----
-        As with dict input, every rate listed in any block is added to the
-        other blocks with ``m0`` 0. With table input it keeps the ``parms``,
-        ``formula`` and ``tol`` of the first block that lists it, so that the
-        KINETICS lines stay valid. The padding is kept for the
-        ``externalio`` layer files (see #38).
+        Only the rates listed in each block are written to that ``KINETICS``
+        block; rates defined only in other blocks are not injected. External
+        layer files written via ``map_species_property_to_grid()`` default
+        absent rates to ``0.0`` without mutating ``data``.
         """
         if isinstance(components, dict):
             if settings is not None or options:
@@ -465,7 +463,6 @@ class KineticPhases(Block):
             tables.warn_dict_input("KineticPhases")
             super().__init__(components, ic)
             tables.warn_dict_steps(self.data)
-            self.data = utils.fill_missing_minerals(self.data)
             self.block_numbers = None
             self.settings = {}
             self.keyword_options = {}
@@ -833,8 +830,10 @@ class Mup3d(object):
         if self.solutions.ic is None:
             block_numbers = getattr(self.solutions, 'block_numbers', None)
             self.solutions.ic = 1 if not block_numbers else block_numbers[0]
-        if isinstance(self.solutions.ic, (int, float)):
+        if isinstance(self.solutions.ic, (int, float, np.integer, np.floating)):
             self.solutions.ic = np.reshape([self.solutions.ic]*self.nxyz, self.grid_shape)
+        elif isinstance(self.solutions.ic, (list, tuple)):
+            self.solutions.ic = np.asarray(self.solutions.ic)
             # print(self.solutions.ic.shape, self.nxyz, self.grid_shape)
         assert self.solutions.ic.shape == self.grid_shape, (
             f'Initial conditions array must be an array of the shape ({self.grid_shape})'
@@ -2134,16 +2133,21 @@ class Mup3d(object):
         if self.equilibrium_phases is None:
             return
         data = self.equilibrium_phases.data
-        first = data[next(iter(data))]
-        differ = sorted(
-            name for name in first
-            if any(name in phases and phases[name].get('si') != first[name].get('si')
-                   for phases in data.values())
-        )
+        if not data:
+            return
+        first_si = {}
+        differ = set()
+        for phases in data.values():
+            for name, values in phases.items():
+                si = values.get('si')
+                if name not in first_si:
+                    first_si[name] = si
+                elif si != first_si[name]:
+                    differ.add(name)
         if differ:
             warnings.warn(
                 "externalio uses the si of the first EQUILIBRIUM_PHASES block in every cell; "
-                f"si differs between blocks for {', '.join(differ)}",
+                f"si differs between blocks for {', '.join(sorted(differ))}",
                 stacklevel=3,
             )
 
@@ -2171,15 +2175,20 @@ class Mup3d(object):
                     lost.append(f"exchangers related to a phase ({', '.join(related)}) "
                                 f"in EXCHANGE {number}")
         kinetics = self.kinetic_phases
-        if kinetics is not None:
+        if kinetics is not None and kinetics.data:
             data = kinetics.data
-            first = data[next(iter(data))]
             for key in ('parms', 'formula'):
-                differ = sorted(name for name in first
-                                if any(phases.get(name, {}).get(key) != first[name].get(key)
-                                       for phases in data.values() if name in phases))
+                first_seen = {}
+                differ = set()
+                for phases in data.values():
+                    for name, values in phases.items():
+                        val = values.get(key)
+                        if name not in first_seen:
+                            first_seen[name] = val
+                        elif val != first_seen[name]:
+                            differ.add(name)
                 if differ:
-                    lost.append(f"{key} of blocks other than the first for {', '.join(differ)}")
+                    lost.append(f"{key} of blocks other than the first for {', '.join(sorted(differ))}")
             tol = sorted({name for phases in data.values() for name, values in phases.items()
                           if 'tol' in values})
             if tol:
@@ -2363,35 +2372,35 @@ class Mup3d(object):
             self.phreeqc_rm = phreeqcrm_from_yaml
         return
 
-    def write_internal_parameters(self, internals = {
-                                                    "equilibrium_phases": ["si"],
-                                                    "kinetic_phases": ["parms", "formula", "steps"],
-                                                    "exchange_phases": ["dummy"]
-                                                    }
-                                    ):
+    def write_internal_parameters(self, internals=None):
         """Add non-external attributes to the config object.
 
         Parameters
         ----------
-        internals : dict
+        internals : dict, optional
             Dictionary with phase names as keys and list of attributes to add as values.
-            Default is {
+            Default is ``{
                 "equilibrium_phases": ["si"],
                 "kinetic_phases": ["parms", "formula", "steps"],
                 "exchange_phases": ["dummy"]
-            }.
+            }``.
 
         Returns
         -------
         None
         """
+        if internals is None:
+            internals = {
+                "equilibrium_phases": ["si"],
+                "kinetic_phases": ["parms", "formula", "steps"],
+                "exchange_phases": ["dummy"],
+            }
         valid_internals = {k: v for k, v in internals.items() if getattr(self, k, None) is not None}
         # self.add_read_external_files_flag_to_config(flag=True)
         for key in valid_internals.keys():
             # if key is ot defined continue
             attr_list = internals[key]
             phase_obj = getattr(self, key)
-            data = phase_obj.data[0]
 
             for item in attr_list:
                 if item == "dummy":
@@ -2404,12 +2413,13 @@ class Mup3d(object):
                     # Add the names of the phases to the config object
                     self.config.add_new_configuration(**{attr_name: list(phase_obj.names)})
                 for name in phase_obj.names:
-                    # print(f"Adding internal parameters for {key:<20}: {item} in {name}")
-                    if item in data[name]:
-                        # Create nested attribute name: equilibrium_phases_si_Goethite
-                        attr_name = f"{key}_{item}_{name}"
-                        if not hasattr(self.config, attr_name):
-                            self.config.add_new_configuration(**{attr_name: data[name][item]})
+                    for zone_data in phase_obj.data.values():
+                        if name in zone_data and item in zone_data[name]:
+                            # Create nested attribute name: equilibrium_phases_si_Goethite
+                            attr_name = f"{key}_{item}_{name}"
+                            if not hasattr(self.config, attr_name):
+                                self.config.add_new_configuration(**{attr_name: zone_data[name][item]})
+                            break
 
     def save_mup3d(self, filename='mup3d.pkl'):
         """
