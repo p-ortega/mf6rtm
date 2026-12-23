@@ -176,11 +176,11 @@ class TestLongestCommonSubstring:
         assert longest_common_substring(["GWT", "gwt"]) == ""
 
 
-def _make_transfer_mock(packages=None, ncells=5):
+def _make_transfer_mock(packages=None, ncells=5, nodeuser=None, nxyz=None):
     """Mock Mf6RTM with two components (Cl, Charge) whose transport models hold `ncells` cells plus features."""
     values = {}
     for model, base in (("CL", 1.0), ("CHARGE", 2.0)):
-        values.update(memory(model, ncells, packages))
+        values.update(memory(model, ncells, packages, nodeuser=nodeuser, nodesuser=nxyz))
         neq = len(values[f"{model}/X"])
         values[f"{model}/X"] = base + np.arange(neq, dtype=float) / 10
     mock = MagicMock()
@@ -188,7 +188,7 @@ def _make_transfer_mock(packages=None, ncells=5):
     mock.phreeqcbmi.components = ["Cl", "Charge"]
     mock.phreeqcbmi.ncomps = 2
     mock.component_model_dict = {"Cl": "CL", "Charge": "CHARGE"}
-    mock.nxyz = ncells
+    mock.nxyz = nxyz or ncells
     mock.layout = read_layout(mock.mf6api, ["CL", "CHARGE"])
     mock.charge_offset = 0.5
     mock.min_concentration = None
@@ -235,3 +235,49 @@ class TestTransferWithFeatures:
         np.testing.assert_allclose(mock.mf6api.get_value("CL/X"), expected[0])
         np.testing.assert_allclose(mock.mf6api.get_value("CHARGE/X"), expected[1])
         np.testing.assert_allclose(returned, expected)
+
+
+class TestTransferWithRemovedCells:
+    """With cells removed by IDOMAIN, PhreeqcRM keeps the full grid and MODFLOW 6 only the solved cells."""
+
+    # 7-cell grid, grid cells 2 and 5 (1-based) removed, plus one lake
+    NODEUSER = [1, 3, 4, 6, 7]
+    GRID = [0, 2, 3, 5, 6]
+    REMOVED = [1, 4]
+
+    def _mock(self):
+        mock = _make_transfer_mock({"LKT-1": [6]}, ncells=5, nodeuser=self.NODEUSER, nxyz=7)
+        # what PhreeqcRM holds now, in mol/L
+        mock.phreeqcbmi.GetConcentrations.return_value = np.full(14, 0.007)
+        return mock
+
+    def test_read_spreads_cells_onto_grid(self):
+        mock = self._mock()
+        c_dbl_vect, conc = Mf6RTM._transfer_array_to_phreeqcrm(mock)
+        assert conc.shape == (2, 7)
+        np.testing.assert_allclose(conc[0, self.GRID], 1.0 + np.arange(5) / 10)
+        np.testing.assert_allclose(conc[1, self.GRID], 2.0 + np.arange(5) / 10 - 0.5)
+        # removed cells keep what PhreeqcRM had
+        np.testing.assert_allclose(conc[:, self.REMOVED], utils.concentration_l_to_m3(0.007))
+        assert len(mock.phreeqcbmi.SetConcentrations.call_args[0][0]) == 14
+
+    def test_write_sends_solved_cells_in_mf6_order(self):
+        mock = self._mock()
+        before = mock.mf6api.get_value("CL/X")
+        reacted_l = np.concatenate([np.arange(7) * 1e-3, np.arange(7) * 2e-3])
+        mock._get_cdlbl_vect.return_value = reacted_l.copy()
+        Mf6RTM._transfer_array_to_mf6(mock)
+        cl = mock.mf6api.get_value("CL/X")
+        charge = mock.mf6api.get_value("CHARGE/X")
+        assert len(cl) == 6
+        np.testing.assert_allclose(cl[:5], utils.concentration_l_to_m3(np.array(self.GRID) * 1e-3))
+        np.testing.assert_allclose(charge[:5], utils.concentration_l_to_m3(np.array(self.GRID) * 2e-3) + 0.5)
+        assert cl[5] == before[5]
+
+    def test_saturation_is_zero_in_removed_cells(self):
+        mock = self._mock()
+        mock.mf6api.values["CL/FMI/GWFSAT"] = np.array([1.0, 0.5, 1.0, 1.0, 0.0])
+        mock.mf6api.values["CHARGE/FMI/GWFSAT"] = mock.mf6api.values["CL/FMI/GWFSAT"].copy()
+        sat = Mf6RTM.get_saturation_from_mf6(mock)
+        np.testing.assert_array_equal(sat, [1.0, 0.0, 0.5, 1.0, 0.0, 1.0, 0.0])
+        np.testing.assert_array_equal(mock.phreeqcbmi.sat_now, sat)
