@@ -2112,87 +2112,10 @@ class Mup3d(object):
         """
         self._write_phreeqc_init_file()
         if self.config.reactive['externalio']:
-            if self.equilibrium_phases is not None and getattr(self.equilibrium_phases, 'extras', None):
-                warnings.warn(
-                    "externalio rewrites EQUILIBRIUM_PHASES with si and m0 only; "
-                    "alternative, constraint and force_equality are not carried over",
-                    stacklevel=2,
-                )
-            self._warn_si_differs_between_blocks()
-            self._warn_externalio_exchange_and_kinetics()
             self.write_internal_parameters()
             self.write_external_files_layered()
         self.save_config()
         return
-
-    def _warn_si_differs_between_blocks(self):
-        """Warn when a phase has different si values in different blocks.
-
-        With externalio, write_internal_parameters takes si from the first
-        EQUILIBRIUM_PHASES block only, so every cell gets that value.
-        """
-        if self.equilibrium_phases is None:
-            return
-        data = self.equilibrium_phases.data
-        first = data[next(iter(data))]
-        differ = sorted(
-            name for name in first
-            if any(name in phases and phases[name].get('si') != first[name].get('si')
-                   for phases in data.values())
-        )
-        if differ:
-            warnings.warn(
-                "externalio uses the si of the first EQUILIBRIUM_PHASES block in every cell; "
-                f"si differs between blocks for {', '.join(differ)}",
-                stacklevel=3,
-            )
-
-    def _warn_externalio_exchange_and_kinetics(self):
-        """Warn about EXCHANGE and KINETICS input that externalio does not carry over.
-
-        externalio rewrites EXCHANGE with ``m0`` and ``-equilibrate 1`` only,
-        and KINETICS with ``m0`` and the ``parms`` and ``formula`` of the
-        first block.
-        """
-        lost = []
-        exchange = self.exchange_phases
-        if exchange is not None and getattr(exchange, 'block_numbers', None) is not None:
-            sol_numbers = getattr(self.solutions, 'block_numbers', None)
-            for number in exchange.block_numbers:
-                settings = {**exchange.keyword_options, **exchange.settings.get(number, {})}
-                eq_sol = tables.resolve_equilibrate(settings, sol_numbers, 'EXCHANGE', number)
-                if eq_sol != 1:
-                    lost.append(f"equilibrate {eq_sol} in EXCHANGE {number}")
-                if 'pitzer_exchange_gammas' in settings:
-                    lost.append(f"pitzer_exchange_gammas in EXCHANGE {number}")
-                related = [name for name, entry in exchange.entries.get(number, {}).items()
-                           if 'phase' in entry]
-                if related:
-                    lost.append(f"exchangers related to a phase ({', '.join(related)}) "
-                                f"in EXCHANGE {number}")
-        kinetics = self.kinetic_phases
-        if kinetics is not None:
-            data = kinetics.data
-            first = data[next(iter(data))]
-            for key in ('parms', 'formula'):
-                differ = sorted(name for name in first
-                                if any(phases.get(name, {}).get(key) != first[name].get(key)
-                                       for phases in data.values() if name in phases))
-                if differ:
-                    lost.append(f"{key} of blocks other than the first for {', '.join(differ)}")
-            tol = sorted({name for phases in data.values() for name, values in phases.items()
-                          if 'tol' in values})
-            if tol:
-                lost.append(f"tol for {', '.join(tol)}")
-            settings = getattr(kinetics, 'settings', {})
-            options = getattr(kinetics, 'keyword_options', {})
-            given = [key for key in tables.KINETIC_OPTIONS
-                     if key in options or any(key in values for values in settings.values())]
-            if given:
-                lost.append(', '.join(given))
-        if lost:
-            warnings.warn("externalio rewrites EXCHANGE and KINETICS per cell; these are not "
-                          "carried over: " + "; ".join(lost), stacklevel=3)
 
     def initialize_chem_stress(
         self,
@@ -2363,53 +2286,29 @@ class Mup3d(object):
             self.phreeqc_rm = phreeqcrm_from_yaml
         return
 
-    def write_internal_parameters(self, internals = {
-                                                    "equilibrium_phases": ["si"],
-                                                    "kinetic_phases": ["parms", "formula", "steps"],
-                                                    "exchange_phases": ["dummy"]
-                                                    }
-                                    ):
-        """Add non-external attributes to the config object.
+    def write_internal_parameters(self, internals=("equilibrium_phases", "kinetic_phases",
+                                                   "exchange_phases")):
+        """Add the phase names of each externalio phase type to the config.
+
+        The Regenerator reads the external ``m0`` files of these names and
+        rebuilds each cell from its block in ``phinp.dat``, so ``si``,
+        ``parms`` and ``formula`` are not stored in the config.
 
         Parameters
         ----------
-        internals : dict
-            Dictionary with phase names as keys and list of attributes to add as values.
-            Default is {
-                "equilibrium_phases": ["si"],
-                "kinetic_phases": ["parms", "formula", "steps"],
-                "exchange_phases": ["dummy"]
-            }.
+        internals : sequence of str, optional
+            Phase attributes of the model whose names are added, as
+            ``{attribute}_names``. Default is ``("equilibrium_phases",
+            "kinetic_phases", "exchange_phases")``.
 
         Returns
         -------
         None
         """
-        valid_internals = {k: v for k, v in internals.items() if getattr(self, k, None) is not None}
-        # self.add_read_external_files_flag_to_config(flag=True)
-        for key in valid_internals.keys():
-            # if key is ot defined continue
-            attr_list = internals[key]
-            phase_obj = getattr(self, key)
-            data = phase_obj.data[0]
-
-            for item in attr_list:
-                if item == "dummy":
-                    attr_name = f"{key}_names"
-                    self.config.add_new_configuration(**{attr_name: list(phase_obj.names)})
-                    # Skip dummy items, they are not real parameters
-                    continue
-                attr_name = f"{key}_names"
-                if attr_name not in self.config.__dict__:
-                    # Add the names of the phases to the config object
-                    self.config.add_new_configuration(**{attr_name: list(phase_obj.names)})
-                for name in phase_obj.names:
-                    # print(f"Adding internal parameters for {key:<20}: {item} in {name}")
-                    if item in data[name]:
-                        # Create nested attribute name: equilibrium_phases_si_Goethite
-                        attr_name = f"{key}_{item}_{name}"
-                        if not hasattr(self.config, attr_name):
-                            self.config.add_new_configuration(**{attr_name: data[name][item]})
+        for key in internals:
+            phase_obj = getattr(self, key, None)
+            if phase_obj is not None:
+                self.config.add_new_configuration(**{f"{key}_names": list(phase_obj.names)})
 
     def save_mup3d(self, filename='mup3d.pkl'):
         """

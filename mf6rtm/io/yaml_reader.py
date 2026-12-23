@@ -90,6 +90,35 @@ def load_yaml_to_phreeqcrm(yaml_file_path):
     return yrm, ic1
 
 
+def read_initial_conditions(yaml_file_path):
+    """Read the initial conditions of a PhreeqcRM YAML file.
+
+    Parameters
+    ----------
+    yaml_file_path : str
+        Path to the YAML file.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(ncells, 7)`` block numbers per cell, in the PhreeqcRM column order
+        (solution, equilibrium phases, exchange, surface, gas phase, solid
+        solutions, kinetics); -1 where a cell has no block.
+
+    Raises
+    ------
+    ValueError
+        If the file has no ``InitialPhreeqc2Module`` entry.
+    """
+    with open(yaml_file_path, 'r') as file:
+        yaml_data = yaml.safe_load(file)
+    for item in yaml_data:
+        if item.get('key') == 'InitialPhreeqc2Module':
+            ic = np.array(item.get('ic', []), dtype=int)
+            return ic.reshape(7, -1).T
+    raise ValueError(f"{yaml_file_path} has no InitialPhreeqc2Module entry")
+
+
 def read_output_vars(yaml_file_path):
     """Read the AddOutputVars entries of a PhreeqcRM YAML file, in order.
 
