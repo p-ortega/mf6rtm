@@ -927,9 +927,9 @@ def get_conc_change_mask(
     numpy.ndarray
         1D mask of size nxyz: 0 for inactive cells, 1 for cells to update.
     """
-    # get the difference between the two arrays and divide by ci
+    # get the difference between the two arrays
     relative_change = np.abs(np.divide(
-        (ck - ci), ck, out=np.zeros_like(ci, dtype=float), where=ci!=0
+        (ck - ci), ck, out=(ck != ci).astype(float), where=ck!=0
     )) # avoid division by zero. NOTE: change if truncating is implemented
     diff_boolean = relative_change < threshold
     diff_ones = np.where(diff_boolean, 0, 1)

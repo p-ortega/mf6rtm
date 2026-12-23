@@ -100,6 +100,13 @@ class TestGetConcChangeMask:
         assert np.isfinite(mask).all()
         assert set(np.unique(mask)).issubset({0, 1})
 
+    def test_change_from_or_to_zero_flags_cell(self):
+        """A component rising from zero or falling to zero activates the cell."""
+        ci = np.array([[0.0, 1.0, 0.0, 2.0]])
+        ck = np.array([[5.0, 1.0, 0.0, 0.0]])
+        mask = get_conc_change_mask(ck, ci)
+        np.testing.assert_array_equal(mask, np.array([1, 0, 0, 1]))
+
     def test_threshold_sensitivity(self):
         """A small relative change is active under a tight threshold and
         inactive under a loose one."""
